@@ -44,12 +44,11 @@ Client API:
 
 ### 2.4 Request routing
 
-There are two options:
 
-1. **Server-driven (load balancer).** The load balancer sends the request to an arbitrary node G. This choice does not use the key's hash. G hashes the key to find the preference list.
+
+**Server-driven (load balancer).** The load balancer sends the request to an arbitrary node G. This choice does not use the key's hash. G hashes the key to find the preference list.
     - Read: G coordinates the read itself.
     - Write: G hands the write to a member of the preference list (e.g., B, C, or D) to coordinate.
-2. **Client-driven (paper §6.4).** A partition-aware client library knows the hashing scheme and contacts the right nodes directly.
 
 **To fill:**
 
