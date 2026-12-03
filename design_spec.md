@@ -44,8 +44,6 @@ Client API:
 
 ### 2.4 Request routing
 
-
-
 **Server-driven (load balancer).** The load balancer sends the request to an arbitrary node G. This choice does not use the key's hash. G hashes the key to find the preference list.
     - Read: G coordinates the read itself.
     - Write: G hands the write to a member of the preference list (e.g., B, C, or D) to coordinate.
@@ -53,10 +51,59 @@ Client API:
 **To fill:**
 
 - Which routing option(s) we implement
-- How nodes and clients learn ring membership and token ownership
 - Local storage engine per node
-- Number of virtual nodes per physical node and how tokens are assigned
+- Number of tokens (Q) and the token assignment policy (see §2.5)
 - Architecture diagram (export as .jpg and .xml)
+
+### 2.5 Membership and token assignment (gateway)
+
+**Our position: a central gateway decides token ownership.** This departs from the paper, which uses gossip and seed nodes (§4.8–4.9 of the paper). We keep the paper's decentralized design for reads and writes, and centralize only membership.
+
+**Gateway responsibilities:**
+
+- Keeps the authoritative **ring map**: which node owns which tokens. The map has a **version number** that goes up by one on every change.
+- Accepts node registrations and assigns them tokens.
+- Tells affected nodes directly when their tokens are reassigned, and sends the new ring map to every node.
+- Is **not** on the read/write path. Nodes route requests using their own cached copy of the ring map.
+
+**Startup:**
+
+1. Start the gateway first. It begins with an empty ring map.
+2. Start storage nodes independently, each running in its own thread. Each node is configured with the gateway's address.
+3. On startup, each node registers with the gateway ("I exist, here is my address").
+4. The gateway assigns the node tokens and replies with the node's tokens and the current ring map.
+
+**Adding a node later (manually created):**
+
+1. The new node starts and registers with the gateway, the same way as at startup.
+2. The gateway picks tokens for it, taking a share from **many existing nodes** so that load stays balanced. Each node that gives up tokens is a **donor**.
+3. The gateway contacts each donor **directly** (no gossip): "tokens X, Y are now owned by the new node."
+4. Each donor streams the data for those tokens to the new node, then confirms to the gateway.
+5. Once all donors confirm, the gateway increments the ring version and pushes the new ring map to all nodes.
+6. Donors delete the data for the tokens they gave away only after the new ring version is published.
+
+Startup and adding a node use the same algorithm. The first node to register gets every token, and each later node takes a share from the existing nodes.
+
+**Keeping copies of the ring map current:**
+
+- Every request between nodes carries the sender's ring version. A node that receives a request with an older version replies with a "stale ring" error, and the sender fetches the latest map from the gateway before retrying.
+- Clients get the ring map from the gateway (or any node) at startup, and refresh it when they receive a "stale ring" error.
+
+**Why the paper avoids this, and what we accept:**
+
+- The paper avoids central control because it caused outages at Amazon. A single gateway is a single point of failure.
+- Our mitigation: because the gateway is off the read/write path, a gateway outage only blocks membership changes. Reads and writes keep working on cached ring maps.
+- In exchange, we get one correct ring map, faster and simpler joins, and balanced token placement.
+
+**To fill:**
+
+- Token scheme: fixed number of equal-sized tokens Q (like the paper's strategy 3) or random tokens
+- How many tokens each node takes, and from which donors
+- How replicas are rebalanced: a donor's token change also shifts preference lists for the next N−1 nodes
+- Donor down or crashes during transfer: retry, timeout, or reassign
+- Whether the gateway is replicated (e.g., Raft or etcd) or a single instance
+- Whether the gateway is also the client entry point (the load balancer in §2.4)
+- Node removal and permanent failure: how the gateway reassigns that node's tokens
 
 ---
 
@@ -148,7 +195,7 @@ From the slides:
 **To fill:**
 
 - Failure detection: how a node decides a peer is down
-- Membership: gossip protocol, how a node joins or leaves
+- Membership: handled by the gateway, see §2.5 (node removal still open)
 - Permanent node loss: re-replication and rebalancing
 - Coordinator crash in the middle of a read or write
 - Network partitions: behavior on each side, and what happens when they heal
@@ -164,6 +211,7 @@ Component names come from the mechanisms covered above. Add any that are missing
 | Component | Responsibility | SLIs | SLOs |
 | --- | --- | --- | --- |
 | Request router / coordinator | Route requests, run quorum reads and writes | | |
+| Gateway (membership) | Register nodes, assign tokens, notify donors, publish ring map (§2.5) | | |
 | Partitioning (ring + virtual nodes) | Map keys to nodes | | |
 | Replication | Keep N copies per key | | |
 | Versioning and reconciliation | Vector clocks, syntactic merge | | |
@@ -220,6 +268,7 @@ Notes from converting the slides:
 
 - *Write coordinator:* §2.2 says the owning node (B) coordinates its range. §2.4 says any of B, C, or D can coordinate a write. Decide which applies.
 - *Merkle trees vs. hinted handoff:* see the note in §7.
+- *Central gateway:* a deliberate departure from the paper's gossip-based membership (§2.5). It is a single point of failure for membership changes.
 
 **To fill:**
 
