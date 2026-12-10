@@ -39,8 +39,21 @@ Client API:
 
 ### 2.3 Replication
 
-- Each key is replicated on the N successor nodes in its **preference list**.
+- Replication is **per token**, not per node. Each token has a **primary** (the node that owns it) and N−1 **replica** nodes. Together these N nodes are the token's **preference list**. Every key in the token is stored on all of them.
 - N is configurable per instance.
+- **This departs from the paper.** In the paper, a key's replicas are the next N−1 distinct nodes clockwise on the ring, so moving a token also changes the replicas of its neighbors. Here, the gateway assigns each token's replicas explicitly and records them in the ring map (§2.5).
+- **Replica sets change only when the total number of tokens (Q) changes** (§2.5). When a primary donates a token to a new node, only the primary changes. The token's replicas stay the same, so no replica data moves.
+
+**Choosing replicas (gateway logic):**
+
+- **One role per node per token.** A node is never both the primary and a replica of the same token, so every token has N distinct copies. When a new node steals tokens (§2.5), the gateway only picks tokens the node does not already replicate.
+- **Least-loaded first.** When the gateway assigns a replica, it picks the node holding the fewest replica assignments, breaking ties at random.
+- **Fewer than N nodes.** While the cluster has fewer than N nodes, tokens have as many replicas as the cluster allows. The gateway adds the missing replicas as nodes join. This is the only time replicas are added without Q changing.
+- **When Q doubles:**
+    1. Each token splits in half. Both halves keep the parent's primary and replicas, so no data moves at the split.
+    2. The gateway then rebalances replicas. It moves replica assignments from the nodes holding the most replicas to the nodes holding the fewest, usually the newest nodes. It stops when every node holds about Q × (N−1) ÷ (number of nodes) replicas.
+    3. For each moved replica, the new replica copies the token's data from the primary. The old replica deletes its copy only after the gateway publishes the new ring version, the same rule donors follow (§2.5).
+- **Tradeoff:** a node that joins without causing a doubling becomes a primary for its stolen tokens but holds no replicas until the next doubling. Since Q doubles each time the node count passes a power of two, this imbalance lasts until the cluster's size next doubles.
 
 ### 2.4 Request routing
 
@@ -78,7 +91,7 @@ This puts the risk on the choice of W. With W = 1, a write can be acknowledged w
 
 **Gateway responsibilities:**
 
-- Keeps the authoritative **ring map**: which node owns which tokens. The map has a **version number** that goes up by one on every change.
+- Keeps the authoritative **ring map**: which node is the primary for each token, and which nodes are its replicas (§2.3). The map has a **version number** that goes up by one on every change.
 - Accepts node registrations and assigns them tokens.
 - Tells affected nodes directly when their tokens are reassigned, and sends the new ring map to every node.
 - Is **not** on the read/write path. Nodes route requests using their own cached copy of the ring map.
@@ -123,7 +136,6 @@ Startup and adding a node use the same algorithm. The first node to register get
 
 **To fill:**
 
-- How replicas are rebalanced: a donor's token change also shifts preference lists for the next N−1 nodes
 - Donor down or crashes during transfer: retry, timeout, or reassign
 - Whether the gateway is replicated (e.g., Raft or etcd) or a single instance
 - Node removal and permanent failure: how the gateway reassigns that node's tokens
