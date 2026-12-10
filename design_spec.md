@@ -48,9 +48,13 @@ Client API:
     - Read: G coordinates the read itself.
     - Write: G hands the write to a member of the preference list (e.g., B, C, or D) to coordinate.
 
+**Transport:**
+
+- **Client → load balancer: HTTP.** External clients send `get` and `put` requests over HTTP to the load balancer. The load balancer is separate from the gateway (§2.5).
+- **Load balancer → node, and node → node: TCP.** The load balancer forwards each request to a node over TCP. Nodes also use TCP to talk to each other: forwarding writes, replica reads, hinted handoff, and anti-entropy.
+
 **To fill:**
 
-- Which routing option(s) we implement
 - Local storage engine per node
 - Number of tokens (Q) and the token assignment policy (see §2.5)
 - Architecture diagram (export as .jpg and .xml)
@@ -102,7 +106,6 @@ Startup and adding a node use the same algorithm. The first node to register get
 - How replicas are rebalanced: a donor's token change also shifts preference lists for the next N−1 nodes
 - Donor down or crashes during transfer: retry, timeout, or reassign
 - Whether the gateway is replicated (e.g., Raft or etcd) or a single instance
-- Whether the gateway is also the client entry point (the load balancer in §2.4)
 - Node removal and permanent failure: how the gateway reassigns that node's tokens
 
 ---
