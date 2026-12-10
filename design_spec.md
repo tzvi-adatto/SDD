@@ -53,11 +53,24 @@ Client API:
 - **Client → load balancer: HTTP.** External clients send `get` and `put` requests over HTTP to the load balancer. The load balancer is separate from the gateway (§2.5).
 - **Load balancer → node, and node → node: TCP.** The load balancer forwards each request to a node over TCP. Nodes also use TCP to talk to each other: forwarding writes, replica reads, hinted handoff, and anti-entropy.
 
-**To fill:**
+**Local storage engine.** Each node stores its data in a memtable that is flushed to disk:
 
-- Local storage engine per node
-- Number of tokens (Q) and the token assignment policy (see §2.5)
-- Architecture diagram (export as .jpg and .xml)
+1. Writes go into an in-memory sorted map (the **memtable**).
+2. When the memtable reaches a size threshold, the node writes it to disk as a sorted, immutable file and starts a new, empty memtable.
+3. A read checks the memtable first, then the files on disk from newest to oldest.
+4. Sorted files make it cheap to scan a token range. Donor streaming (§2.5), hinted handoff, and anti-entropy (§7) all scan by range.
+
+There is **no write-ahead log**. Writes still in the memtable are lost if the node crashes. We rely on replication for durability: a crashed node recovers its range from the other replicas through anti-entropy.
+
+This puts the risk on the choice of W. With W = 1, a write can be acknowledged while it exists only in one node's memtable. If that node crashes before the write reaches the other replicas, the write is lost. Anyone who sets W = 1 accepts that risk (see §12).
+
+**Flushing (default).** A node flushes its memtable when it reaches **64 MB**. A new, empty memtable takes writes while the old one is being written to disk, so writes do not wait on the flush.
+
+**Compaction (default).** Compaction is **size-tiered**, and it runs in the background without blocking reads or writes:
+
+- Files on disk are grouped by size. When **4 files** of similar size (within 2× of each other) exist, they are merged into one larger file.
+- During a merge, a version is dropped only if another version of the same key is causally newer by vector clock. Concurrent versions are all kept, so the read path can still return them for reconciliation (§4).
+- Merging keeps the number of files a read must check small. It also reclaims space from overwritten versions.
 
 ### 2.5 Membership and token assignment (gateway)
 
@@ -88,6 +101,14 @@ Client API:
 
 Startup and adding a node use the same algorithm. The first node to register gets every token, and each later node takes a share from the existing nodes.
 
+**Token scheme (gateway logic):**
+
+- The ring is divided into **Q equal-sized tokens**. The gateway starts with Q = 16, so the first node owns all 16.
+- Each node should own at least **16 tokens**. When a new node joins, the gateway checks whether Q ÷ (number of nodes) is still at least 16.
+- If it is not, the gateway **doubles Q** by splitting every token in half. A split does not move any data: both halves stay with the node that owned the original token. The gateway increments the ring version and publishes the new map.
+- The gateway then **redistributes** tokens so that every node, including the new one, owns about Q ÷ (number of nodes). The new node takes tokens from the nodes that currently own the most (the donors), and the donor process above moves the data.
+- Example: 1 node owns 16 tokens. When a 2nd node joins, Q doubles to 32 and each node gets 16. When a 3rd joins, Q doubles to 64 and each node gets about 21. Q doubles again when the 5th node joins (128 tokens, about 25 each).
+
 **Keeping copies of the ring map current:**
 
 - Every request between nodes carries the sender's ring version. A node that receives a request with an older version replies with a "stale ring" error, and the sender fetches the latest map from the gateway before retrying.
@@ -101,8 +122,6 @@ Startup and adding a node use the same algorithm. The first node to register get
 
 **To fill:**
 
-- Token scheme: fixed number of equal-sized tokens Q (like the paper's strategy 3) or random tokens
-- How many tokens each node takes, and from which donors
 - How replicas are rebalanced: a donor's token change also shifts preference lists for the next N−1 nodes
 - Donor down or crashes during transfer: retry, timeout, or reassign
 - Whether the gateway is replicated (e.g., Raft or etcd) or a single instance
@@ -125,7 +144,6 @@ Startup and adding a node use the same algorithm. The first node to register get
 - Write timeout value
 - How the coordinator updates the vector clock
 - What happens to replicas that stored the write after the client already got a timeout
-- Durability risk of W = 1 (see §12)
 
 ---
 
@@ -185,7 +203,9 @@ Before acting on a critical read, the client should show or confirm the fully re
 | Read timeout | 500 ms (example) | |
 | Write timeout | **To fill** | |
 	There can be no such thing as a write timeout- if the leader gets it, the write succeeded.
-| Virtual nodes per host | **To fill** | |
+| Tokens (virtual nodes) per node | 16 at start | Q doubles as nodes join (§2.5) |
+| Memtable flush threshold | 64 MB | Default (§2.4) |
+| Compaction trigger | 4 files of similar size | Size-tiered, default (§2.4) |
 
 ---
 
@@ -276,6 +296,7 @@ Notes from converting the slides:
 - *Write coordinator:* §2.2 says the owning node (B) coordinates its range. §2.4 says any of B, C, or D can coordinate a write. Decide which applies.
 - *Merkle trees vs. hinted handoff:* see the note in §7.
 - *Central gateway:* a deliberate departure from the paper's gossip-based membership (§2.5). It is a single point of failure for membership changes.
+- *W = 1 with no write-ahead log:* a write can be acknowledged while it exists only in one node's memtable. If that node crashes before replicating it, the write is lost even though the client was told it succeeded. This is a known, accepted risk: whoever chooses W = 1 takes it on. A higher W avoids it (§2.4, §3).
 
 **To fill:**
 
