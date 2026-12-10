@@ -96,8 +96,10 @@ Client API:
 
 - Read timeout value
 - Whether stale replicas are repaired during reads (read repair)
+	I think we should add read repair- doesn't seem very difficult?
 - Vector clock growth and truncation policy
 - Default merge behavior if the client provides none
+	What? Don't we just return everything and its the client's job to deal with it?
 
 ---
 
@@ -117,6 +119,7 @@ Before acting on a critical read, the client should show or confirm the fully re
 
 - Which option(s) we implement
 - Whether R can be set per request in the API
+	I thought in general R should be a per cluster value.
 
 ---
 
@@ -131,6 +134,7 @@ Before acting on a critical read, the client should show or confirm the fully re
 | Read grace timer | 200 ms (example) | Option 2 in §5 |
 | Read timeout | 500 ms (example) | |
 | Write timeout | **To fill** | |
+	There can be no such thing as a write timeout- if the leader gets it, the write succeeded.
 | Virtual nodes per host | **To fill** | |
 
 ---
@@ -193,7 +197,7 @@ Component names come from the mechanisms covered above. Add any that are missing
 
 **To fill:**
 
-- OpenTelemetry: what is instrumented (metrics, logs, traces) and in which components
+- OpenTelemetry: what is instruoymented (metrics, logs, traces) and in which components
 - Prometheus: metrics exported and scrape setup
 - Grafana: dashboards
 - Tracing: following one request through coordinator → replicas
