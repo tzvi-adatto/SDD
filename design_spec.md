@@ -93,7 +93,7 @@ This puts the risk on the choice of W. With W = 1, a write can be acknowledged w
 **Adding a node later (manually created):**
 
 1. The new node starts and registers with the gateway, the same way as at startup.
-2. The gateway picks tokens for it, taking a share from **many existing nodes** so that load stays balanced. Each node that gives up tokens is a **donor**.
+2. The gateway picks tokens for it **at random** from the existing nodes (see "Token scheme" below). Each node that gives up tokens is a **donor**.
 3. The gateway contacts each donor **directly** (no gossip): "tokens X, Y are now owned by the new node."
 4. Each donor streams the data for those tokens to the new node, then confirms to the gateway.
 5. Once all donors confirm, the gateway increments the ring version and pushes the new ring map to all nodes.
@@ -106,8 +106,9 @@ Startup and adding a node use the same algorithm. The first node to register get
 - The ring is divided into **Q equal-sized tokens**. The gateway starts with Q = 16, so the first node owns all 16.
 - Each node should own at least **16 tokens**. When a new node joins, the gateway checks whether Q ÷ (number of nodes) is still at least 16.
 - If it is not, the gateway **doubles Q** by splitting every token in half. A split does not move any data: both halves stay with the node that owned the original token. The gateway increments the ring version and publishes the new map.
-- The gateway then **redistributes** tokens so that every node, including the new one, owns about Q ÷ (number of nodes). The new node takes tokens from the nodes that currently own the most (the donors), and the donor process above moves the data.
-- Example: 1 node owns 16 tokens. When a 2nd node joins, Q doubles to 32 and each node gets 16. When a 3rd joins, Q doubles to 64 and each node gets about 21. Q doubles again when the 5th node joins (128 tokens, about 25 each).
+- The gateway does **not** reshuffle the whole ring. The new node **steals** about Q ÷ (number of nodes) tokens, picked at random from all tokens owned by existing nodes. Only the stolen tokens move, through the donor process above. Every other token stays where it is.
+- Because the picks are random, nodes end up with roughly equal shares, not exactly equal ones.
+- Example: 1 node owns 16 tokens. When a 2nd node joins, Q doubles to 32 and the new node steals 16 at random. When a 3rd joins, Q doubles to 64 and the new node steals about 21. Q doubles again when the 5th node joins (128 tokens, and the new node steals about 25).
 
 **Keeping copies of the ring map current:**
 
