@@ -112,6 +112,14 @@ This puts the risk on the choice of W. With W = 1, a write can be acknowledged w
 5. Once all donors confirm, the gateway increments the ring version and pushes the new ring map to all nodes.
 6. Donors delete the data for the tokens they gave away only after the new ring version is published.
 
+**If a donor fails before it finishes donating:**
+
+1. The gateway asks the donor **once more**.
+2. If that fails too, the gateway asks a **backup**: one of the token's replicas, which holds the same data (§2.3). The backup streams the token's data to the new node and confirms to the gateway.
+3. If that backup also fails, the gateway tries the token's other replicas in turn.
+4. If no node holding the token responds, the token stays with its current primary, and the gateway retries the transfer later. The new node still joins with its other tokens.
+5. A failed donor that comes back learns that it is no longer the primary when it next receives a newer ring map. It then deletes its copy of the token, as in step 6 above.
+
 Startup and adding a node use the same algorithm. The first node to register gets every token, and each later node takes a share from the existing nodes.
 
 **Token scheme (gateway logic):**
@@ -136,7 +144,6 @@ Startup and adding a node use the same algorithm. The first node to register get
 
 **To fill:**
 
-- Donor down or crashes during transfer: retry, timeout, or reassign
 - Whether the gateway is replicated (e.g., Raft or etcd) or a single instance
 - Node removal and permanent failure: how the gateway reassigns that node's tokens
 
