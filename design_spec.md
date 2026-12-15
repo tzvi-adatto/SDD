@@ -12,7 +12,7 @@ Dynamo is a highly available, eventually consistent key-value store. Write avail
 
 Client API:
 
-- `get(key)` returns one or more versions of the object, plus a **context**.
+- `get(key)` returns one or more versions of the object, plus a **context**. It takes an optional **R** for critical reads (§5).
 - `put(key, context, object)` writes a new version. The context identifies the version being updated and carries its vector clock.
 
 **To fill:**
@@ -42,13 +42,16 @@ Client API:
 - Replication is **per token**, not per node. Each token has a **primary** (the node that owns it) and N−1 **replica** nodes. Together these N nodes are the token's **preference list**. Every key in the token is stored on all of them.
 - N is configurable per instance.
 - **This departs from the paper.** In the paper, a key's replicas are the next N−1 distinct nodes clockwise on the ring, so moving a token also changes the replicas of its neighbors. Here, the gateway assigns each token's replicas explicitly and records them in the ring map (§2.5).
-- **Replica sets change only when the total number of tokens (Q) changes** (§2.5). When a primary donates a token to a new node, only the primary changes. The token's replicas stay the same, so no replica data moves.
+- **Replica sets never change because of a donation.** When a primary donates a token to a new node, only the primary changes. The token's replicas stay the same, so no replica data moves. Replica sets change only when:
+    - the total number of tokens (Q) doubles (§2.5),
+    - the cluster still has fewer than N nodes and a new node joins, or
+    - a node is permanently removed.
 
 **Choosing replicas (gateway logic):**
 
 - **One role per node per token.** A node is never both the primary and a replica of the same token, so every token has N distinct copies. When a new node steals tokens (§2.5), the gateway only picks tokens the node does not already replicate.
 - **Least-loaded first.** When the gateway assigns a replica, it picks the node holding the fewest replica assignments, breaking ties at random.
-- **Fewer than N nodes.** While the cluster has fewer than N nodes, tokens have as many replicas as the cluster allows. The gateway adds the missing replicas as nodes join. This is the only time replicas are added without Q changing.
+- **Fewer than N nodes.** While the cluster has fewer than N nodes, tokens have as many replicas as the cluster allows. The gateway adds the missing replicas as nodes join.
 - **When Q doubles:**
     1. Each token splits in half. Both halves keep the parent's primary and replicas, so no data moves at the split.
     2. The gateway then rebalances replicas. It moves replica assignments from the nodes holding the most replicas to the nodes holding the fewest, usually the newest nodes. It stops when every node holds about Q × (N−1) ÷ (number of nodes) replicas.
@@ -58,8 +61,11 @@ Client API:
 ### 2.4 Request routing
 
 **Server-driven (load balancer).** The load balancer sends the request to an arbitrary node G. This choice does not use the key's hash. G hashes the key to find the preference list.
-    - Read: G coordinates the read itself.
-    - Write: G hands the write to a member of the preference list (e.g., B, C, or D) to coordinate.
+
+- Read: G coordinates the read itself.
+- Write: G hands the write to the token's **primary** (e.g., B) to coordinate. If the primary is down, G hands it to one of the token's replicas (C or D) instead. Using one coordinator whenever possible creates fewer conflicting versions.
+
+This is the only routing option. Clients never see the ring map and never contact nodes directly.
 
 **Transport:**
 
@@ -118,7 +124,7 @@ This puts the risk on the choice of W. With W = 1, a write can be acknowledged w
 2. If that fails too, the gateway asks a **backup**: one of the token's replicas, which holds the same data (§2.3). The backup streams the token's data to the new node and confirms to the gateway.
 3. If that backup also fails, the gateway tries the token's other replicas in turn.
 4. If no node holding the token responds, the token stays with its current primary, and the gateway retries the transfer later. The new node still joins with its other tokens.
-5. A failed donor that comes back learns that it is no longer the primary when it next receives a newer ring map. It then deletes its copy of the token, as in step 6 above.
+5. A failed donor that comes back learns that it is no longer the primary when it next receives a newer ring map. Before deleting anything, it syncs the token with the new primary using Merkle trees (§7), because it may hold writes that no other node has. It deletes its copy only after the sync finishes.
 
 Startup and adding a node use the same algorithm. The first node to register gets every token, and each later node takes a share from the existing nodes.
 
@@ -134,7 +140,7 @@ Startup and adding a node use the same algorithm. The first node to register get
 **Keeping copies of the ring map current:**
 
 - Every request between nodes carries the sender's ring version. A node that receives a request with an older version replies with a "stale ring" error, and the sender fetches the latest map from the gateway before retrying.
-- Clients get the ring map from the gateway (or any node) at startup, and refresh it when they receive a "stale ring" error.
+- Clients do not hold the ring map. They only talk to the load balancer (§2.4).
 
 **Why the paper avoids this, and what we accept:**
 
@@ -152,18 +158,19 @@ Startup and adding a node use the same algorithm. The first node to register get
 ## 3. Write path
 
 1. The client calls `put(key, context, object)`. The context holds the version being updated and its vector clock, which is used to track causality.
-2. The request reaches a node, via the load balancer or directly. That node hashes the key to find the preference list.
+2. The load balancer sends the request to a node G, which hashes the key to find the preference list. G hands the write to the token's primary, or to a replica if the primary is down (§2.4). That node is the **coordinator**.
 3. The coordinator (e.g., B) stores the write and forwards it to the rest of the preference list (C and D when N = 3).
 4. The write succeeds once **W** replicas acknowledge it.
 5. If preferred replicas are unavailable, a **sloppy quorum** uses substitute nodes. **Hinted handoff** later moves the data to the intended nodes once they recover.
 6. **Our position: W = 1**, so that a write never fails while at least one node is up. One acknowledgement counts as success, and the update spreads to other replicas over time or is merged during reconciliation.
-    - Only if **zero** nodes acknowledge before the timeout does the client get an error (e.g., "write failed, please retry").
+    - With W = 1, the write has succeeded as soon as the coordinator stores it.
+7. **Write timeout: 500 ms.** If fewer than W nodes acknowledge in time, the client gets a timeout error. With W = 1, this means that no acknowledgement arrived at all.
+    - A timeout means **"outcome unknown"**, not "failed". Some replicas may have stored the write. They keep it, and it spreads to the others as usual.
+    - The client can retry. A retry may create a concurrent version, which is reconciled on a later read (§4).
 
 **To fill:**
 
-- Write timeout value
 - How the coordinator updates the vector clock
-- What happens to replicas that stored the write after the client already got a timeout
 
 ---
 
@@ -174,55 +181,46 @@ Startup and adding a node use the same algorithm. The first node to register get
 3. Each replica returns its version(s) of the object together with its context (vector clock).
 4. G waits for **R** responses, then does **syntactic reconciliation**. It uses vector clocks to find which versions are causally related and drops the older ones.
 5. If fewer than R respond, G keeps going down the preference list to find nodes holding hinted data. Example: E holds data meant for C, which is down.
-6. If G still has fewer than R responses, the read fails and the client gets an error.
-7. If the read succeeds, G returns every version it could not reconcile (concurrent versions).
+6. If G still has fewer than R responses at the **read timeout (500 ms)**, the read fails and the client gets an error.
+7. If the read succeeds, G returns every version it could not reconcile (concurrent versions). There is no default merge: merging is the client's job.
 8. The client does **semantic reconciliation** by merging the conflicting versions into one.
     - Our merge policy keeps data, at the cost of possibly bringing back items that were deleted.
 9. The client writes the merged version back as a new `put`. Its vector clock marks it as later than every version it merged.
 
+**Read repair.** After answering the client, G compares the versions each replica returned. It sends any replica that was out of date the versions it is missing. This adds no delay to the read.
+
 **To fill:**
 
-- Read timeout value
-- Whether stale replicas are repaired during reads (read repair)
-	I think we should add read repair- doesn't seem very difficult?
 - Vector clock growth and truncation policy
-- Default merge behavior if the client provides none
-	What? Don't we just return everything and its the client's job to deal with it?
 
 ---
 
 ## 5. Consistency-sensitive reads
 
-Some operations cannot tolerate eventual consistency, for example a read that comes right before an irreversible action. For those reads we proposed two options:
+Some operations cannot tolerate eventual consistency, for example a read that comes right before an irreversible action. For those reads, the client sets a higher R.
 
-1. **Per-operation R.** Use a higher R for critical reads (e.g., R = 3) than for ordinary reads (e.g., R = 2). This trades some speed for consistency.
-2. **Grace timer.** Keep the normal R, but add a timer that is separate from the read timeout.
-    - Before the timer runs out (e.g., 200 ms), keep listening for extra replicas even after R have answered.
-    - When the timer runs out: if at least R have answered, the read succeeds. Otherwise keep waiting.
-    - When the read timeout is reached (e.g., 500 ms): if fewer than R have answered, the read fails.
+- **R is a per-cluster default (R = 2) with an optional per-request override.** Ordinary reads use the default. A critical read passes its own R in the `get` call (e.g., R = 3).
+- **How high R must be.** A read is sure to overlap the latest acknowledged write only if R + W > N. With N = 3 and W = 1, that requires R = 3.
+- **No substitutes.** A critical read counts only answers from the N nodes in the token's preference list. If too few of them answer before the read timeout, the read fails. A substitute node holding hinted data does not count.
+- **Remaining gap.** If a substitute node accepted the latest write and has not handed it back yet, a critical read can still miss it.
+- **Tradeoff.** Critical reads are slower, and they fail when a needed replica is down.
+
+We considered a grace timer (waiting a little longer for extra replicas after R have answered) and dropped it. It makes a fresh read more likely but does not guarantee one.
 
 Before acting on a critical read, the client should show or confirm the fully reconciled value (syntactic and semantic), so the action is based on a final state.
-
-**To fill:**
-
-- Which option(s) we implement
-- Whether R can be set per request in the API
-	I thought in general R should be a per cluster value.
 
 ---
 
 ## 6. Configuration parameters
 
-| Parameter | Value from slides | Notes |
+| Parameter | Value | Notes |
 | --- | --- | --- |
 | N (replicas) | 3 (example) | Configurable per instance |
 | W (write quorum) | 1 | Our proposal, for always-writable |
-| R (read quorum) | 2 | Default reads |
-| R (critical reads) | 3 | Option 1 in §5 |
-| Read grace timer | 200 ms (example) | Option 2 in §5 |
-| Read timeout | 500 ms (example) | |
-| Write timeout | **To fill** | |
-	There can be no such thing as a write timeout- if the leader gets it, the write succeeded.
+| R (read quorum) | 2 | Per-cluster default |
+| R (critical reads) | 3 | Set per request (§5) |
+| Read timeout | 500 ms | §4 |
+| Write timeout | 500 ms | Means "outcome unknown" (§3) |
 | Tokens (virtual nodes) per node | 16 at start | Q doubles as nodes join (§2.5) |
 | Memtable flush threshold | 64 MB | Default (§2.4) |
 | Compaction trigger | 4 files of similar size | Size-tiered, default (§2.4) |
@@ -233,10 +231,10 @@ Before acting on a critical read, the client should show or confirm the fully re
 
 From the slides:
 
-- **Temporary node failure.** When a node Q goes down, its replica responsibility moves to a node S further down the preference list, so there are always N copies. S keeps a hint and sends the data back to Q when Q recovers.
+- **Temporary node failure.** When a node X goes down, its replica responsibility moves to a node S further down the preference list, so there are always N copies. S keeps a hint and sends the data back to X when X recovers.
 - **Sloppy quorum.** Reads and writes go to the first N *healthy* nodes, not strictly the first N in the preference list.
 - **Merkle trees.** Each tree node is the hash of its children. Replicas compare trees to find which key ranges differ and transfer only those.
-    - Used to limit what S sends back to Q, and for anti-entropy between replicas.
+    - Used to limit what S sends back to X, and for anti-entropy between replicas.
     - *Check against paper: the paper uses hinted handoff for temporary failures and Merkle-tree anti-entropy for replicas that drift or failed for a long time (§4.6–4.7).*
 
 **To fill:**
@@ -264,12 +262,12 @@ Component names come from the mechanisms covered above. Add any that are missing
 | Versioning and reconciliation | Vector clocks, syntactic merge | | |
 | Hinted handoff | Hold and return data for down nodes | | |
 | Anti-entropy (Merkle trees) | Find and repair replica differences | | |
-| Client library | Partition-aware routing, semantic merge | | |
+| Client library | Send requests to the load balancer over HTTP, semantic merge | | |
 | Monitoring and control UI | See §9 | | |
 
 **To fill:**
 
-- Missing components (membership, failure detection, storage engine, ...)
+- Missing components (failure detection, storage engine, ...)
 - SLIs and SLOs for each component
 
 ---
@@ -288,7 +286,7 @@ Component names come from the mechanisms covered above. Add any that are missing
 
 **To fill:**
 
-- OpenTelemetry: what is instruoymented (metrics, logs, traces) and in which components
+- OpenTelemetry: what is instrumented (metrics, logs, traces) and in which components
 - Prometheus: metrics exported and scrape setup
 - Grafana: dashboards
 - Tracing: following one request through coordinator → replicas
@@ -313,7 +311,6 @@ Component names come from the mechanisms covered above. Add any that are missing
 
 Notes from converting the slides:
 
-- *Write coordinator:* §2.2 says the owning node (B) coordinates its range. §2.4 says any of B, C, or D can coordinate a write. Decide which applies.
 - *Merkle trees vs. hinted handoff:* see the note in §7.
 - *Central gateway:* a deliberate departure from the paper's gossip-based membership (§2.5). It is a single point of failure for membership changes.
 - *W = 1 with no write-ahead log:* a write can be acknowledged while it exists only in one node's memtable. If that node crashes before replicating it, the write is lost even though the client was told it succeeded. This is a known, accepted risk: whoever chooses W = 1 takes it on. A higher W avoids it (§2.4, §3).
