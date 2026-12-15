@@ -13,7 +13,7 @@ Dynamo is a highly available, eventually consistent key-value store. Write avail
 Client API:
 
 - `get(key)` returns one or more versions of the object, plus a **context**. It takes an optional **R** for critical reads (§5).
-- `put(key, context, object)` writes a new version. The context identifies the version being updated and carries its vector clock.
+- `put(key, context, object)` writes a new version. The context identifies the version being updated and carries its vector clock. A successful `put` returns the new version's context.
 
 **Goals (Default, paper §1–2):**
 
@@ -63,10 +63,7 @@ Client API:
 - Replication is **per token**, not per node. Each token has a **primary** (the node that owns it) and N−1 **replica** nodes. Together these N nodes are the token's **preference list**. Every key in the token is stored on all of them.
 - N is configurable per instance.
 - **This departs from the paper.** In the paper, a key's replicas are the next N−1 distinct nodes clockwise on the ring, so moving a token also changes the replicas of its neighbors. Here, the gateway assigns each token's replicas explicitly and records them in the ring map (§2.5).
-- **Replica sets never change because of a donation.** When a primary donates a token to a new node, only the primary changes. The token's replicas stay the same, so no replica data moves. Replica sets change only when:
-    - the total number of tokens (Q) doubles (§2.5),
-    - the cluster still has fewer than N nodes and a new node joins, or
-    - a node is permanently removed.
+- **Replica sets change only when a node joins or is permanently removed.** On a join, the gateway moves just enough replicas to give the new node an equal share (see "Rebalancing replicas" below). A donation by itself changes only the token's primary.
 
 **Substitute nodes.** When a node in the preference list is down, a substitute stands in for it. To find one, start at the token and walk **clockwise** around the ring, looking at the primary of each token passed:
 
@@ -82,11 +79,13 @@ Every node walks the same ring map, so nodes that agree on which peers are down 
 - **Spread across failure domains.** Where possible, the N copies of a token are in different failure domains (§7). This rule comes before the least-loaded rule.
 - **Least-loaded first.** When the gateway assigns a replica, it picks the node holding the fewest replica assignments, breaking ties at random.
 - **Fewer than N nodes.** While the cluster has fewer than N nodes, tokens have as many replicas as the cluster allows. The gateway adds the missing replicas as nodes join.
-- **When Q doubles:**
-    1. Each token splits in half. Both halves keep the parent's primary and replicas, so no data moves at the split.
-    2. The gateway then rebalances replicas. It moves replica assignments from the nodes holding the most replicas to the nodes holding the fewest, usually the newest nodes. It stops when every node holds about Q × (N−1) ÷ (number of nodes) replicas.
-    3. For each moved replica, the new replica copies the token's data from the primary. The old replica deletes its copy only after the gateway publishes the new ring version, the same rule donors follow (§2.5).
-- **Tradeoff:** a node that joins without causing a doubling becomes a primary for its stolen tokens but holds no replicas until the next doubling. Since Q doubles each time the node count passes a power of two, this imbalance lasts until the cluster's size next doubles.
+- **When Q doubles:** each token splits in half. Both halves keep the parent's primary and replicas, so no data moves at the split.
+- **Rebalancing replicas (on every join):**
+    1. After the new node's primary tokens are chosen, and after any doubling, the gateway moves replica assignments from the nodes holding the most replicas to the nodes holding the fewest, usually the new node.
+    2. It stops when every node holds about Q × (N−1) ÷ (number of nodes) replicas. The rules above still apply to every move.
+    3. **One join gives each token at most one new holder**, counting both stolen tokens and moved replicas. Otherwise a read with R = 2 could reach only new nodes and miss existing data. In our simulation this rule did not change the load balance.
+    4. For each moved replica, the new replica copies the token's data from the primary. The old replica deletes its copy only after the gateway publishes the new ring version and a final comparison finishes, the same rule donors follow (§2.5).
+- **Tradeoff:** every join copies replica data as well as stolen tokens, so joins take longer. In our simulation, a join moved about 25% of all replicas at 4 nodes but only about 3% at 30. In return, load stays even at every cluster size (§8).
 
 ### 2.4 Request routing
 
@@ -96,6 +95,8 @@ Every node walks the same ring map, so nodes that agree on which peers are down 
 - Write: G hands the write to the token's **primary** (e.g., B) to coordinate. If the primary is down, G hands it to one of the token's replicas (C or D) instead. If the whole preference list is down, G hands it to the first substitute node (§2.3). Using one coordinator whenever possible creates fewer conflicting versions.
 
 This is the only routing option. Clients never see the ring map and never contact nodes directly.
+
+**How the load balancer knows the nodes.** It registers with the gateway, which sends it the list of node addresses on every change. It does not get the ring map. It saves the list to disk, so it can restart while the gateway is down.
 
 **Transport:**
 
@@ -142,11 +143,12 @@ This puts the risk on the choice of W. With W = 1, a write can be acknowledged w
 **Adding a node later (manually created):**
 
 1. The new node starts and registers with the gateway, the same way as at startup.
-2. The gateway picks tokens for it **at random** from the existing nodes (see "Token scheme" below). Each node that gives up tokens is a **donor**.
+2. The gateway picks tokens for it **at random** from the existing nodes (see "Token scheme" below). Each node that gives up tokens is a **donor**. The gateway also picks the replicas that the new node will hold (§2.3).
 3. The gateway contacts each donor **directly** (no gossip): "tokens X, Y are now owned by the new node."
 4. Each donor streams the data for those tokens to the new node, then confirms to the gateway.
-5. Once all donors confirm, the gateway increments the ring version and pushes the new ring map to all nodes.
-6. Donors delete the data for the tokens they gave away only after the new ring version is published.
+5. The new node copies the data for its replicas from each token's primary, or from another replica if the primary fails. If no copy can be made, that replica stays where it was and the gateway retries later.
+6. Once all donors and replica copies are confirmed or postponed, the gateway increments the ring version and pushes the new ring map to all nodes.
+7. After the new ring version is published, each donor and old replica compares the token **once more** with its new holder, using Merkle trees (§7), and sends anything missing. This catches writes that arrived after the copy. Only then does it delete its data.
 
 **If a donor fails before it finishes donating:**
 
@@ -156,6 +158,14 @@ This puts the risk on the choice of W. With W = 1, a write can be acknowledged w
 4. If no node holding the token responds, the token stays with its current primary, and the gateway retries the transfer later. The new node still joins with its other tokens.
 5. A failed donor that comes back learns that it is no longer the primary when it next receives a newer ring map. Before deleting anything, it syncs the token with the new primary using Merkle trees (§7), because it may hold writes that no other node has. It deletes its copy only after the sync finishes.
 
+**If a node restarts after an outage:**
+
+- Each node creates a permanent **node ID** the first time it starts and saves it to disk. It sends this ID whenever it registers.
+- If the gateway finds the ID in the ring map, the node **keeps its existing tokens and replicas**. Nothing is reassigned. If the node's address changed, the gateway updates it in a new ring version.
+- The node gets the writes it missed through hinted handoff and anti-entropy (§7).
+- If the gateway is down, the node starts with its saved ring map and registers when the gateway returns.
+- A node that lost its disk has no ID, so it joins as a new node. An administrator removes the old ID as a permanent loss.
+
 Startup and adding a node use the same algorithm. The first node to register gets every token, and each later node takes a share from the existing nodes.
 
 **Token scheme (gateway logic):**
@@ -163,13 +173,14 @@ Startup and adding a node use the same algorithm. The first node to register get
 - The ring is divided into **Q equal-sized tokens**. The gateway starts with Q = 16, so the first node owns all 16.
 - Each node should own at least **16 tokens**. When a new node joins, the gateway checks whether Q ÷ (number of nodes) is still at least 16.
 - If it is not, the gateway **doubles Q** by splitting every token in half. A split does not move any data: both halves stay with the node that owned the original token. The gateway increments the ring version and publishes the new map.
-- The gateway does **not** reshuffle the whole ring. The new node **steals** about Q ÷ (number of nodes) tokens, picked at random from all tokens owned by existing nodes. Only the stolen tokens move, through the donor process above. Every other token stays where it is.
+- The gateway does **not** reshuffle the whole ring. The new node **steals** about Q ÷ (number of nodes) tokens, picked at random from all tokens owned by existing nodes. Only the stolen tokens change primary, through the donor process above. The new node also takes about Q × (N−1) ÷ (number of nodes) replicas (§2.3). Everything else stays where it is.
 - Because the picks are random, nodes end up with roughly equal shares, not exactly equal ones.
 - Example: 1 node owns 16 tokens. When a 2nd node joins, Q doubles to 32 and the new node steals 16 at random. When a 3rd joins, Q doubles to 64 and the new node steals about 21. Q doubles again when the 5th node joins (128 tokens, and the new node steals about 25).
 
 **Keeping copies of the ring map current:**
 
-- Every request between nodes carries the sender's ring version. A node that receives a request with an older version replies with a "stale ring" error, and the sender fetches the latest map from the gateway before retrying.
+- Every request between nodes carries the sender's ring version. A node that receives a request with an older version replies with a "stale ring" error, and the sender fetches the latest map from the gateway before retrying. If the gateway is down, the sender gets the newer map from the node that sent the error.
+- If the **receiver** has the older version, it gets the newer map first, from the gateway or from the sender, and then handles the request. If it cannot get one, it uses the map it has.
 - Clients do not hold the ring map. They only talk to the load balancer (§2.4).
 
 **Why the paper avoids this, and what we accept:**
@@ -182,7 +193,7 @@ Startup and adding a node use the same algorithm. The first node to register get
 
 - The gateway saves the ring map and a timestamped history of membership changes to disk before publishing them. The paper's nodes keep the same kind of history (§4.8.1).
 - After a crash, the gateway restarts, loads the saved map, and continues. Until then, membership changes wait and reads and writes continue.
-- Each node also saves its latest ring map to disk. If the gateway's disk is lost, the gateway restores the copy with the highest version number held by any node.
+- Each node also saves its latest ring map to disk. If the gateway's disk is lost, the administrator starts it with a **"recover"** option. It collects the nodes' saved maps for **10 seconds** and restores the one with the highest version number. The option is needed because a gateway that lost its disk looks the same as one starting for the first time.
 
 **Node removal and permanent failure (Default, based on paper §4.8.1, §4.9, and §6.2):**
 
@@ -209,13 +220,14 @@ Startup and adding a node use the same algorithm. The first node to register get
     - With W = 1, the write has succeeded as soon as the coordinator stores it.
 7. **Write timeout: 500 ms.** If fewer than W nodes acknowledge in time, the client gets a timeout error. With W = 1, this means that no acknowledgement arrived at all.
     - A timeout means **"outcome unknown"**, not "failed". Some replicas may have stored the write. They keep it, and it spreads to the others as usual.
+    - If **no node can be reached** at all, the write was definitely not stored. The client gets a separate **"unavailable"** error instead of "outcome unknown".
     - The client can retry. A retry may create a concurrent version, which is reconciled on a later read (§4).
 
 **Updating the vector clock:**
 
 - A vector clock is a list of (node, counter) pairs.
 - The coordinator copies the clock from the request's context and adds 1 to its own counter. If it has no entry yet, it adds one starting at 1. Example: B coordinates a write whose context is [(B, 1)], so the new version gets [(B, 2)].
-- The context is empty only for a new key. To update an existing key, the client must `get` it first and pass back the context.
+- The context is empty only for a new key. To update an existing key, the client passes back the context from its latest `get` or successful `put`. Returning the context from `put` lets a client update twice in a row without conflicting with its own write. After a timeout there is no new context, so the client must `get` the key again.
 - Two versions with the **same clock but different values** are treated as concurrent, and both are kept. This happens when two clients write from the same context through the same coordinator.
 - *Known gap:* if a client has seen only one of those two versions and writes again, its new clock also looks newer than the version it never saw, and that version is dropped.
 
@@ -226,13 +238,14 @@ Startup and adding a node use the same algorithm. The first node to register get
 1. The client requests a key. A node (G) coordinates the read (server-driven coordination).
 2. G hashes the key and sends read requests to all N replicas in the preference list.
 3. Each replica returns its version(s) of the object together with its context (vector clock).
-4. G waits for **R** responses, then does **syntactic reconciliation**. It uses vector clocks to find which versions are causally related and drops the older ones.
+4. G waits for **R** responses, then does **syntactic reconciliation**. It uses vector clocks to find which versions are causally related and drops the older ones. This is automatic: the application does nothing.
 5. If fewer than R respond, G asks the substitute nodes, found by walking clockwise (§2.3), because they may hold hinted data. Example: E is the substitute for C, which is down, so E holds data meant for C.
 6. If G still has fewer than R responses at the **read timeout (500 ms)**, the read fails and the client gets an error.
 7. If the read succeeds, G returns every version it could not reconcile (concurrent versions). There is no default merge: merging is the client's job.
-8. The client does **semantic reconciliation** by merging the conflicting versions into one.
+8. The client does **semantic reconciliation** by merging the conflicting versions into one. This is **never automatic**: the application calls the client library's **"merge and save"** operation when it chooses. Until then, the versions stay in conflict and reads keep returning all of them.
+    - The store treats values as raw bytes, so the **application supplies the merge function** and the client library calls it. The library includes one example for sets, such as shopping carts, that keeps every item found in any version.
     - Our merge policy keeps data, at the cost of possibly bringing back items that were deleted.
-9. The client writes the merged version back as a new `put`. Its vector clock marks it as later than every version it merged.
+9. "Merge and save" writes the merged version back as a new `put`. Its vector clock marks it as later than every version it merged. It returns the new context, as any `put` does.
 
 **Read repair.** After answering the client, G compares the versions each replica returned. It sends any replica that was out of date the versions it is missing. This adds no delay to the read.
 
@@ -245,6 +258,7 @@ Startup and adding a node use the same algorithm. The first node to register get
 Some operations cannot tolerate eventual consistency, for example a read that comes right before an irreversible action. For those reads, the client sets a higher R.
 
 - **R is a per-cluster default (R = 2) with an optional per-request override.** Ordinary reads use the default. A critical read passes its own R in the `get` call (e.g., R = 3).
+- **Allowed values.** R must be from 1 to N; any other value is rejected as an invalid request. A read whose R is **above the cluster default** is a critical read. A read with a lower or equal R is an ordinary read.
 - **How high R must be.** A read is sure to overlap the latest acknowledged write only if R + W > N. With N = 3 and W = 1, that requires R = 3.
 - **No substitutes.** A critical read counts only answers from the N nodes in the token's preference list. If too few of them answer before the read timeout, the read fails. A substitute node holding hinted data does not count.
 - **Remaining gap.** If a substitute node accepted the latest write and has not handed it back yet, a critical read can still miss it.
@@ -286,13 +300,15 @@ From the slides:
 - **Temporary node failure.** When a node X goes down, its replica responsibility moves to a substitute node S, the next healthy node clockwise (§2.3), so there are N copies whenever enough healthy nodes exist. S keeps the data separately, with a hint naming X. Every 10 seconds *(ours)* S checks whether X is back. Once X confirms it has the data, S deletes its copy.
 - **Sloppy quorum.** Reads and writes go to the healthy nodes in the preference list, plus a clockwise substitute for each one that is down. Critical reads are the exception (§5).
 - **Merkle trees.** Each tree node is the hash of its children. Replicas compare trees to find which key ranges differ and transfer only those.
-    - Used to limit what S sends back to X, and for anti-entropy between replicas.
+    - Used for anti-entropy between replicas and for the final comparison after a transfer (§2.5).
+    - *Not used for hints.* S holds only some of a token's keys, so its tree would never match X's. Instead, S first sends a short fingerprint (hash) of each version and then sends only the versions X lacks. This replaces the slides' use of Merkle trees here.
     - Every token's replicas compare trees at least once every 10 minutes *(ours)*.
     - *Checked against the paper: it uses hinted handoff for temporary failures and Merkle-tree anti-entropy for replicas that drift or failed for a long time (§4.6–4.7).*
 
 **Failure detection (default).** Each node decides for itself which peers are down, with no cluster-wide agreement:
 
 - If a peer does not reply within **100 ms**, the sender moves on to another node for that request.
+- A node that is asked to **coordinate** a request may need longer than that, so it replies **"accepted"** at once. The 100 ms limit applies to that reply, and the 500 ms timeout applies to the whole request.
 - After **3 missed replies in a row**, the sender marks the peer as down and stops sending it requests. It then pings the peer every **1 second** and marks it as up again when it replies.
 - The load balancer uses the same rules to avoid sending requests to nodes that are down.
 - This only covers temporary failures. It never changes the ring map.
@@ -339,17 +355,17 @@ SLOs marked *(paper)* use a figure reported in the paper; the rest are ours. "p9
 | Load balancer | Accept client HTTP requests, forward them to a healthy node (§2.4) | Share of requests answered successfully; end-to-end latency | 99.9995% successful *(paper §6.6)*; p99.9 ≤ 300 ms *(paper §6.1)* |
 | Request router / coordinator | Route requests, run quorum reads and writes | `get` and `put` latency measured at the coordinator | p99.9 ≤ 200 ms *(paper §6.1)* |
 | Gateway (membership) | Register nodes, assign tokens, notify donors, publish ring map (§2.5) | Time for a new ring version to reach every healthy node | ≤ 10 s *(the paper's limit for stale client maps, §6.4)* |
-| Partitioning (ring + virtual nodes) | Map keys to nodes | Share of nodes whose request load is more than 15% from the average | ≤ 20% of nodes, measured right after Q doubles *(paper §6.2; see the note below)* |
+| Partitioning (ring + virtual nodes) | Map keys to nodes | Share of nodes whose request load is more than 15% from the average | ≤ 20% of nodes, at any cluster size *(paper §6.2; see the note below)* |
 | Replication | Keep N copies per key | Time tokens spend with fewer than N copies after a node is removed | ≤ 10 minutes at the tested size (§1) |
 | Versioning and reconciliation | Vector clocks, syntactic merge | Share of reads that return exactly one version | ≥ 99.94% *(paper §6.3)* |
 | Hinted handoff | Hold and return data for down nodes | Time from a node's recovery until its hints are delivered | 99% within 60 s |
 | Anti-entropy (Merkle trees) | Find and repair replica differences | Time since each token's replicas were last compared | ≤ 10 minutes for every token |
 | Failure detection | Track which peers are down (§7) | Time for a node that is sending requests to a crashed peer to mark it as down | ≤ 1 s |
 | Storage engine | Memtable, flushing, compaction (§2.4) | Local read latency over the last 60 s | p99 ≤ 50 ms *(the paper's example threshold, §6.5)* |
-| Client library | Send requests to the load balancer over HTTP, semantic merge | Share of multi-version reads that are merged and written back | 100% |
+| Client library | Send requests to the load balancer over HTTP, semantic merge | Share of "merge and save" calls that succeed | 99.9995%, the same target as other requests |
 | Monitoring and control UI | See §9 | Age of the data shown | ≤ 30 s |
 
-**Note on load balance.** We simulated the token scheme in §2.5 with evenly spread requests, counting each node's primary and replica roles. Right after Q doubles (5, 9, 17, or 33 nodes), at most about 4% of nodes were more than 15% from the average. The balance then gets worse until the next doubling, because new nodes hold no replicas (§2.3): at 30 nodes almost every node was off by more than 15%, and the busiest carried about 1.7 times the average. Between doublings we therefore record this SLI but do not enforce the SLO.
+**Note on load balance.** We simulated the token scheme in §2.5 up to 33 nodes with evenly spread requests and no failure domains, counting each node's primary and replica roles. At every size, on average at most about 5% of nodes were more than 15% from the average, and the busiest node carried about 1.17 times the average. An earlier design moved replicas only when Q doubled; at 30 nodes almost every node was out of balance and the busiest carried about 1.7 times the average. Primary tokens alone are less even, because they are picked at random: at 30 nodes about a third of nodes held a primary share more than 15% from the average. This affects write coordination (§12).
 
 ---
 
@@ -366,6 +382,8 @@ The paper lets an administrator add and remove nodes from a command line tool or
 - Hints waiting for delivery, time since each token's last anti-entropy run, and token transfers in progress
 - Share of reads returning more than one version
 - Current N, R, and W, as read-only values
+
+**How it knows a node's health.** Nodes notice failures only when they send requests (§7), so a quiet cluster would show a dead node as healthy. The gateway therefore pings every node once a second. This is for display only and never changes membership.
 
 **What actions it allows (Default):**
 
@@ -391,7 +409,9 @@ The paper does not name any tools, so these defaults are ours. They measure what
 - *Logs:* structured, with the node ID, ring version, and trace ID. Nodes log membership changes, peers going down or up, token transfers, and checksum failures. Values are never logged.
 - *Traces:* every client request, as described below.
 
-**Prometheus (Default):** scrapes the Collector every **15 seconds**. Latencies are exported as histograms with bucket edges at 50, 200, 300, and 500 ms, so the limits in this spec can be checked directly.
+**Storing traces and logs (ours):** Prometheus and Grafana do not store traces, so **Jaeger** stores them and Grafana displays them. The Collector writes logs to a file.
+
+**Prometheus (Default):** scrapes the Collector every **15 seconds**. Request and storage latencies are exported as histograms with bucket edges at 5, 10, 25, **50**, 100, 150, **200**, 250, **300**, 400, and **500** ms. The bold edges match limits in this spec, so those can be checked directly. The others make p99.9 estimates more precise.
 
 **Tracing one request (Default):** the trace ID travels with the request over HTTP and TCP. A trace has one span for each step: load balancer → G → coordinator → each replica → storage engine. Spans record R or W, how many nodes answered, whether a substitute was used, and the number of versions returned. Read repair and hint delivery appear as linked spans. All requests are traced by default, and the sampling rate can be lowered for load tests.
 
@@ -416,15 +436,20 @@ The paper does not name any tools, so these defaults are ours. They measure what
 - Vector clocks: older, newer, concurrent, and same-clock cases, plus truncation.
 - Merkle trees: equal data gives equal roots, and a difference is traced to the right key range.
 - Storage engine: reads return the same result before and after a flush and a compaction, and concurrent versions are kept.
-- Gateway: every token has one primary, no node holds two roles for a token, and Q doubles at the 2nd, 3rd, 5th, and 9th node.
+- Gateway: every token has one primary, no node holds two roles for a token, Q doubles at the 2nd, 3rd, 5th, and 9th node, and after every join replica counts differ by at most about one per node when no failure domains are set.
 
 **Integration tests:**
 
+- A node restarting with its saved ID: it keeps its tokens and replicas and receives the writes it missed.
+- A node with an old ring map while the gateway is down: it gets the newer map from a peer and its request succeeds.
+- An R below 1 or above N is rejected.
 - Substitutes: with a preference-list node down, writes go to the next healthy node clockwise, and the hint is delivered when the node returns.
 - Removing a live node and a dead node: every token returns to N copies, and no data is lost except in the accepted W = 1 crash case (§12).
 - A `put` followed by a `get` through the load balancer.
 - A node joining while the cluster is running, with all existing keys still readable afterwards.
 - Read repair bringing an out-of-date replica up to date.
+- A write that reaches a donor after it copied the token, but before the new ring map is published, is on the new holder after the join.
+- With no node reachable, a `put` returns "unavailable".
 
 **Fault injection:**
 
@@ -446,7 +471,7 @@ The paper does not name any tools, so these defaults are ours. They measure what
 - *One node down:* stop one node during the run.
 - *Membership change:* add a node and remove a node during the run.
 
-Load balance is also measured at 17 nodes, right after Q doubles, where its SLO applies (§8).
+Load balance is measured in the baseline run and again after the node is added, against its SLO (§8).
 
 ---
 
@@ -462,7 +487,7 @@ Notes from converting the slides:
 
 - **Losing acknowledged writes.** With W = 1, one crash can lose a write (above). A power failure that stops all of a token's nodes at once loses everything in their memtables, whatever W is. The paper reduces this risk by having one replica write straight to disk (§6.1) and notes that most services use W above 1, commonly (N, R, W) = (3, 2, 2) (§4.6, §6). We keep W = 1 and accept the risk.
 - **Overloaded primaries.** We send every write to the token's primary. Amazon tried this and dropped it, because uneven load broke its latency targets; any of the top N nodes may coordinate instead (§5 of the paper). We keep the primary because it creates fewer conflicting versions. If the latency SLOs fail with popular keys, this is the first thing to change.
-- **Uneven load between doublings.** New nodes hold no replicas until Q next doubles (see the note in §8).
+- **Uneven primary tokens.** Random stealing leaves some nodes with more primary tokens than others, so they coordinate more writes (see the note in §8). Replicas are evened out on every join; primary tokens are not.
 - **Losing a substitute.** If a substitute dies before delivering its hints, anti-entropy copies the data from another replica. If no other replica has it, the write is lost.
 - **Gateway outage during a node failure.** The cluster keeps running with fewer copies until the gateway returns and the node can be removed.
 
