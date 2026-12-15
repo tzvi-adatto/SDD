@@ -253,19 +253,81 @@ From the slides:
 
 ## 8. Components, SLIs and SLOs
 
-Component names come from the mechanisms covered above. Add any that are missing.
+## 8. Components, SLIs and SLOs
 
-| Component | Responsibility | SLIs | SLOs |
-| --- | --- | --- | --- |
-| Request router / coordinator | Route requests, run quorum reads and writes | | |
-| Gateway (membership) | Register nodes, assign tokens, notify donors, publish ring map (§2.5) | | |
-| Partitioning (ring + virtual nodes) | Map keys to nodes | | |
-| Replication | Keep N copies per key | | |
-| Versioning and reconciliation | Vector clocks, syntactic merge | | |
-| Hinted handoff | Hold and return data for down nodes | | |
-| Anti-entropy (Merkle trees) | Find and repair replica differences | | |
-| Client library | Partition-aware routing, semantic merge | | |
-| Monitoring and control UI | See §9 | | |
+SLOs are set on what clients experience. Component SLIs explain why an SLO
+is at risk; they drive diagnosis and tickets, not pages, unless noted.
+
+**Conventions**
+- Each ratio SLI is good events / valid events over a rolling 30 days.
+- Request SLIs are measured in the client library, so unreachable
+  coordinators and timeouts count as failures.
+- Valid events exclude malformed and unauthorized requests. Throttled
+  requests count as failures if the client is within its quota.
+- Latency SLIs cover objects ≤ 100 KB. Larger objects are reported separately.
+
+### 8.1 Service SLOs
+
+| SLI | Good event | SLO |
+|---|---|---|
+| Write availability | `put()` acknowledged by W nodes before the 1 s deadline; hinted replicas count | 99.99% |
+| Read availability | `get()` returns a value, sibling versions, or a valid "not found" after R responses, within 1 s | 99.99% |
+| Write latency | Successful `put()` completes in < 300 ms | 99.9% |
+| Read latency | Successful `get()` completes in < 300 ms | 99.9% |
+| Freshness | Probe `get()` issued 1 s after an acknowledged `put()` returns that version or a descendant | 99.9% |
+| Replica convergence | Acknowledged write reaches all N preferred nodes within 5 min | 99.9% |
+| Durability | Acknowledged probe write is still readable, or causally superseded, when audited | 100%; any loss is an incident |
+
+Sibling versions are expected behavior, not errors. Reads that return them
+are tracked in 8.2.
+
+### 8.2 Component SLIs
+
+| Component | SLI | Objective | What a miss suggests |
+|---|---|---|---|
+| Request coordinator | % of requests reaching quorum without a hinted replica | ≥ 99.9% | Node failures or a partition |
+| Partitioning (consistent hashing) | % of nodes with load within 15% of the mean | ≥ 90% | Hot keys or poor token placement |
+| Replication | % of key ranges with N healthy replicas on distinct physical nodes | ≥ 99.9%; page if any range has < W | Reduced durability margin |
+| Versioning (vector clocks) | % of reads returning a single version | ≥ 99.9% | Concurrent writers or a partition |
+| Versioning (vector clocks) | % of writes that truncate the clock | < 0.01% | Lost causality, false conflicts |
+| Hinted handoff | % of hints delivered within 10 min of the target recovering | ≥ 99% | Handoff is throttled or stuck |
+| Anti-entropy (Merkle trees) | % of key ranges compared with all replicas in the last 24 h | ≥ 99% | Undetected divergence |
+| Membership (gossip) | % of ring changes seen by all live nodes within 60 s | ≥ 99% | Split ring views, misrouting |
+| Failure detection | % of failed nodes bypassed by peers within 10 s | ≥ 99% | Slow requests during failures |
+| Local storage engine | % of local reads and writes completing in < 20 ms | ≥ 99.9% | Disk saturation or compaction |
+
+### 8.3 Error budgets and alerting
+
+A 99.99% SLO allows 0.01% of requests to fail, equivalent to about 4.3
+minutes of full outage per 30 days.
+
+| Burn rate | Long / short window | Budget used | Action |
+|---|---|---|---|
+| 14.4x | 1 h / 5 min | 2% | Page |
+| 6x | 6 h / 30 min | 5% | Page |
+| 1x | 3 d / 6 h | 10% | Ticket |
+
+An alert fires only when both windows exceed the burn rate. If the 30-day
+budget is spent, risky releases and ring changes pause until it recovers.
+Durability has no error budget.
+
+### 8.4 Measurement
+
+- **Request SLIs:** client-library counters and latency histograms, split by
+  operation. Aggregate the histograms; never average percentiles across nodes.
+- **Freshness and durability:** probes write known keys across all key ranges,
+  then read them back after 1 s, 1 h, 1 day and 30 days.
+- **Convergence:** sample acknowledged writes and query each preferred node
+  directly, bypassing the quorum.
+read/sec
+write/sec
+read success rate -amt that need reconciliation or fail
+write success rate- amt that succeed
+read latency
+write latency
+durability
+time to perform hinted handoff
+
 
 **To fill:**
 
