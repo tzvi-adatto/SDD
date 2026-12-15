@@ -2,7 +2,7 @@
 
 Ari & Tzvi · Draft of 2026-12-03
 
-> Built from our Dynamo presentation slides. Items marked **To fill** are open. Notes in *italics* flag spots where the slides may need checking against the paper.
+> Built from our Dynamo presentation slides. Items marked **Default** were open and are now settled: *(paper §x)* means the value or approach comes from the Dynamo paper, and *(ours)* means the paper does not specify it and we chose it. Notes in *italics* flag spots where the slides may need checking against the paper.
 
 ---
 
@@ -15,12 +15,33 @@ Client API:
 - `get(key)` returns one or more versions of the object, plus a **context**. It takes an optional **R** for critical reads (§5).
 - `put(key, context, object)` writes a new version. The context identifies the version being updated and carries its vector clock.
 
-**To fill:**
+**Goals (Default, paper §1–2):**
 
-- Goals
-- Non-goals
-- Target scale (number of nodes, keys, request rate)
-- Data model limits (key and value size)
+- **Always writable.** A write is accepted during node failures and network partitions.
+- **Fast at the tail.** 99.9% of reads and writes finish within 300 ms.
+- **Incremental scaling.** Nodes are added one at a time, while the cluster keeps serving requests.
+- **Tunable.** N, R, and W are set per cluster to trade off availability, consistency, durability, and speed.
+- **Self-repairing.** Replicas that miss updates catch up without manual work.
+
+**Non-goals (Default):**
+
+- Operations across several keys, transactions, isolation, queries, or a relational schema *(paper §2.1)*.
+- Strong consistency by default. Critical reads (§5) are the only stricter option.
+- Authentication, authorization, or protection from malicious nodes. The cluster runs on a trusted network *(paper §2.1)*.
+- A separate `delete` operation. The API has only `get` and `put`; an application removes an item by writing a new version without it *(paper §4.1, §4.4)*.
+- Nodes of different capacity. Every node is assumed to be equal *(ours; departs from paper §2.3, because §2.5 gives every node about the same share)*.
+
+**Target scale (Default):**
+
+- **Design target:** up to hundreds of nodes per cluster *(paper §2.1)*.
+- **Tested size:** 30 nodes with N = 3 *(the paper's load-balancing experiment, §6.2)*, 1 million keys *(ours)*, and a peak of 500 requests per second *(the paper's example SLA, §2.2)*.
+
+**Data model limits (Default):**
+
+- Keys and values are opaque byte arrays. The MD5 hash of the key gives its 128-bit position on the ring *(paper §4.1)*.
+- A value is at most **1 MB**. The paper targets objects "usually less than 1 MB" (§2.1); we enforce it as a limit.
+- A key is at most **1 KB** *(ours)*.
+- A `put` over either limit is rejected with an error before anything is stored.
 
 ---
 
@@ -47,9 +68,18 @@ Client API:
     - the cluster still has fewer than N nodes and a new node joins, or
     - a node is permanently removed.
 
+**Substitute nodes.** When a node in the preference list is down, a substitute stands in for it. To find one, start at the token and walk **clockwise** around the ring, looking at the primary of each token passed:
+
+- Skip any node that is down, is already in the token's preference list, or was already picked as a substitute for this request. The first node left is the substitute.
+- If several preference-list nodes are down, keep walking to find one substitute for each, in preference-list order.
+- Stop after one full turn. If there are not enough healthy nodes, the request continues with the nodes that were found.
+
+Every node walks the same ring map, so nodes that agree on which peers are down pick the same substitutes. Nodes that disagree may pick different ones; hinted handoff and anti-entropy (§7) still bring the data back. A substitute is temporary and is never added to the ring map. This follows the paper's clockwise walk (§4.6), starting from our per-token preference lists.
+
 **Choosing replicas (gateway logic):**
 
 - **One role per node per token.** A node is never both the primary and a replica of the same token, so every token has N distinct copies. When a new node steals tokens (§2.5), the gateway only picks tokens the node does not already replicate.
+- **Spread across failure domains.** Where possible, the N copies of a token are in different failure domains (§7). This rule comes before the least-loaded rule.
 - **Least-loaded first.** When the gateway assigns a replica, it picks the node holding the fewest replica assignments, breaking ties at random.
 - **Fewer than N nodes.** While the cluster has fewer than N nodes, tokens have as many replicas as the cluster allows. The gateway adds the missing replicas as nodes join.
 - **When Q doubles:**
@@ -63,7 +93,7 @@ Client API:
 **Server-driven (load balancer).** The load balancer sends the request to an arbitrary node G. This choice does not use the key's hash. G hashes the key to find the preference list.
 
 - Read: G coordinates the read itself.
-- Write: G hands the write to the token's **primary** (e.g., B) to coordinate. If the primary is down, G hands it to one of the token's replicas (C or D) instead. Using one coordinator whenever possible creates fewer conflicting versions.
+- Write: G hands the write to the token's **primary** (e.g., B) to coordinate. If the primary is down, G hands it to one of the token's replicas (C or D) instead. If the whole preference list is down, G hands it to the first substitute node (§2.3). Using one coordinator whenever possible creates fewer conflicting versions.
 
 This is the only routing option. Clients never see the ring map and never contact nodes directly.
 
@@ -104,7 +134,7 @@ This puts the risk on the choice of W. With W = 1, a write can be acknowledged w
 
 **Startup:**
 
-1. Start the gateway first. It begins with an empty ring map.
+1. Start the gateway first. On its first start it has an empty ring map. After a restart it loads the saved one (see "Gateway replication" below).
 2. Start storage nodes independently, each running in its own thread. Each node is configured with the gateway's address.
 3. On startup, each node registers with the gateway ("I exist, here is my address").
 4. The gateway assigns the node tokens and replies with the node's tokens and the current ring map.
@@ -148,10 +178,23 @@ Startup and adding a node use the same algorithm. The first node to register get
 - Our mitigation: because the gateway is off the read/write path, a gateway outage only blocks membership changes. Reads and writes keep working on cached ring maps.
 - In exchange, we get one correct ring map, faster and simpler joins, and balanced token placement.
 
-**To fill:**
+**Gateway replication (Default, ours):** the gateway is a **single instance**, not replicated. The paper has no gateway, so it gives no default.
 
-- Whether the gateway is replicated (e.g., Raft or etcd) or a single instance
-- Node removal and permanent failure: how the gateway reassigns that node's tokens
+- The gateway saves the ring map and a timestamped history of membership changes to disk before publishing them. The paper's nodes keep the same kind of history (§4.8.1).
+- After a crash, the gateway restarts, loads the saved map, and continues. Until then, membership changes wait and reads and writes continue.
+- Each node also saves its latest ring map to disk. If the gateway's disk is lost, the gateway restores the copy with the highest version number held by any node.
+
+**Node removal and permanent failure (Default, based on paper §4.8.1, §4.9, and §6.2):**
+
+- **Removal is always an explicit administrator action** (§9). An outage alone never removes a node, because outages are usually temporary.
+- For each token where the removed node was the **primary**, the gateway promotes one of the token's replicas, picked at random. The replica already holds the data. *(Departs from the paper, which gives the tokens to random remaining nodes. Promoting a replica avoids copying the data before it can be served.)*
+- For each copy that is now missing, the gateway picks a new replica using the rules in §2.3. The new replica copies the data from the primary, or from another replica if the primary fails. It joins the preference list in a new ring version once the copy is complete. Anti-entropy picks up writes that arrived during the copy.
+- **If the removed node is still running**, it keeps its roles until the copies are complete and the new ring version is published. Then it shuts down.
+- **If the removed node is dead**, the gateway publishes the promotions at once. Affected tokens have N−1 copies until the new replicas finish.
+- Hints held for the removed node are delivered to the token's current primary instead.
+- If fewer than N nodes remain, tokens have as many copies as the cluster allows.
+- Q never shrinks when nodes leave.
+- A removed node that comes back registers as a new node. Before deleting old data, it syncs that data with the current primaries, the same way a failed donor does.
 
 ---
 
@@ -161,7 +204,7 @@ Startup and adding a node use the same algorithm. The first node to register get
 2. The load balancer sends the request to a node G, which hashes the key to find the preference list. G hands the write to the token's primary, or to a replica if the primary is down (§2.4). That node is the **coordinator**.
 3. The coordinator (e.g., B) stores the write and forwards it to the rest of the preference list (C and D when N = 3).
 4. The write succeeds once **W** replicas acknowledge it.
-5. If preferred replicas are unavailable, a **sloppy quorum** uses substitute nodes. **Hinted handoff** later moves the data to the intended nodes once they recover.
+5. If preferred replicas are unavailable, a **sloppy quorum** uses substitute nodes, found by walking clockwise (§2.3). **Hinted handoff** later moves the data to the intended nodes once they recover.
 6. **Our position: W = 1**, so that a write never fails while at least one node is up. One acknowledgement counts as success, and the update spreads to other replicas over time or is merged during reconciliation.
     - With W = 1, the write has succeeded as soon as the coordinator stores it.
 7. **Write timeout: 500 ms.** If fewer than W nodes acknowledge in time, the client gets a timeout error. With W = 1, this means that no acknowledgement arrived at all.
@@ -184,7 +227,7 @@ Startup and adding a node use the same algorithm. The first node to register get
 2. G hashes the key and sends read requests to all N replicas in the preference list.
 3. Each replica returns its version(s) of the object together with its context (vector clock).
 4. G waits for **R** responses, then does **syntactic reconciliation**. It uses vector clocks to find which versions are causally related and drops the older ones.
-5. If fewer than R respond, G keeps going down the preference list to find nodes holding hinted data. Example: E holds data meant for C, which is down.
+5. If fewer than R respond, G asks the substitute nodes, found by walking clockwise (§2.3), because they may hold hinted data. Example: E is the substitute for C, which is down, so E holds data meant for C.
 6. If G still has fewer than R responses at the **read timeout (500 ms)**, the read fails and the client gets an error.
 7. If the read succeeds, G returns every version it could not reconcile (concurrent versions). There is no default merge: merging is the client's job.
 8. The client does **semantic reconciliation** by merging the conflicting versions into one.
@@ -225,6 +268,11 @@ Before acting on a critical read, the client should show or confirm the fully re
 | Write timeout | 500 ms | Means "outcome unknown" (§3) |
 | Tokens (virtual nodes) per node | 16 at start | Q doubles as nodes join (§2.5) |
 | Vector clock size limit | 10 pairs | Oldest pair is dropped (§4) |
+| Maximum value size | 1 MB | Default (§1) |
+| Maximum key size | 1 KB | Default (§1) |
+| Anti-entropy interval | 10 minutes per token | Default (§7) |
+| Hint delivery check | Every 10 s | Default (§7) |
+| Background work limit | Slow down when p99 storage reads near 50 ms | Default (§7) |
 | Failure detection | 100 ms reply timeout, down after 3 misses, ping every 1 s | Defaults (§7) |
 | Memtable flush threshold | 64 MB | Default (§2.4) |
 | Compaction trigger | 4 files of similar size | Size-tiered, default (§2.4) |
@@ -235,11 +283,12 @@ Before acting on a critical read, the client should show or confirm the fully re
 
 From the slides:
 
-- **Temporary node failure.** When a node X goes down, its replica responsibility moves to a node S further down the preference list, so there are always N copies. S keeps a hint and sends the data back to X when X recovers.
-- **Sloppy quorum.** Reads and writes go to the first N *healthy* nodes, not strictly the first N in the preference list.
+- **Temporary node failure.** When a node X goes down, its replica responsibility moves to a substitute node S, the next healthy node clockwise (§2.3), so there are N copies whenever enough healthy nodes exist. S keeps the data separately, with a hint naming X. Every 10 seconds *(ours)* S checks whether X is back. Once X confirms it has the data, S deletes its copy.
+- **Sloppy quorum.** Reads and writes go to the healthy nodes in the preference list, plus a clockwise substitute for each one that is down. Critical reads are the exception (§5).
 - **Merkle trees.** Each tree node is the hash of its children. Replicas compare trees to find which key ranges differ and transfer only those.
     - Used to limit what S sends back to X, and for anti-entropy between replicas.
-    - *Check against paper: the paper uses hinted handoff for temporary failures and Merkle-tree anti-entropy for replicas that drift or failed for a long time (§4.6–4.7).*
+    - Every token's replicas compare trees at least once every 10 minutes *(ours)*.
+    - *Checked against the paper: it uses hinted handoff for temporary failures and Merkle-tree anti-entropy for replicas that drift or failed for a long time (§4.6–4.7).*
 
 **Failure detection (default).** Each node decides for itself which peers are down, with no cluster-wide agreement:
 
@@ -255,11 +304,27 @@ From the slides:
 
 **Disk or data corruption.** Each block in a file on disk has a checksum, which the node verifies on every read. If a check fails, the node does not answer with that data. It copies the affected key range again from the token's other nodes through anti-entropy.
 
-**To fill:**
+**Permanent node loss (Default):** an administrator removes the node, and the gateway promotes replicas and rebuilds the missing copies (§2.5).
 
-- Permanent node loss: re-replication and rebalancing
-- Network partitions: behavior on each side, and what happens when they heal
-- Rack or data center failure: replica placement across failure domains
+**Network partitions (Default, paper §3.3, §4.5–4.7):**
+
+- **During a partition**, each side treats the nodes it cannot reach as down and uses clockwise substitutes for them.
+    - *Writes* succeed on both sides, because W = 1 needs only one reachable node.
+    - *Reads* succeed on a side that has at least R reachable nodes. They may be out of date. If no reachable node holds the key, the client gets "not found" even though the other side may have it.
+    - *Critical reads* (R = 3) fail on any side that cannot reach all N nodes in the token's preference list.
+    - *Membership changes* need the gateway, so a side without it keeps using its cached ring map.
+- **After it heals**, pings mark the peers as up again, nodes fetch the latest ring map if theirs is old, and substitutes deliver their hints. Read repair and anti-entropy fix what remains. If both sides wrote the same key, both versions are kept and the client merges them (§4).
+- Administrators should not remove nodes because of a partition; the nodes are still alive.
+
+**Rack or data center failure (Default, paper §4.6):** the paper spreads each key's copies across data centers.
+
+- Each node registers with a **failure domain** label, such as a rack or data center name.
+- The gateway places a token's N copies in N different domains. If there are fewer than N domains, it spreads the copies as evenly as it can. It applies this both when it picks replicas and when a new node steals tokens.
+- With N copies in N domains, losing one whole domain leaves N−1 copies, so default reads and writes continue.
+- Substitutes are picked by the clockwise walk alone, without looking at domains *(ours)*.
+- If no labels are set, all nodes count as one domain and this rule has no effect.
+
+**Background work (Default, paper §6.5):** streaming, hinted handoff, anti-entropy, and compaction must not slow down client requests. Each node watches its 99th percentile storage read time over the last 60 seconds and slows background work as it gets close to 50 ms.
 
 ---
 
@@ -267,47 +332,79 @@ From the slides:
 
 Component names come from the mechanisms covered above.
 
+SLOs marked *(paper)* use a figure reported in the paper; the rest are ours. "p99.9" is the 99.9th percentile. The paper measures tail latency, not averages (§2.2), and so do we.
+
 | Component | Responsibility | SLIs | SLOs |
 | --- | --- | --- | --- |
-| Load balancer | Accept client HTTP requests, forward them to a healthy node (§2.4) | | |
-| Request router / coordinator | Route requests, run quorum reads and writes | | |
-| Gateway (membership) | Register nodes, assign tokens, notify donors, publish ring map (§2.5) | | |
-| Partitioning (ring + virtual nodes) | Map keys to nodes | | |
-| Replication | Keep N copies per key | | |
-| Versioning and reconciliation | Vector clocks, syntactic merge | | |
-| Hinted handoff | Hold and return data for down nodes | | |
-| Anti-entropy (Merkle trees) | Find and repair replica differences | | |
-| Failure detection | Track which peers are down (§7) | | |
-| Storage engine | Memtable, flushing, compaction (§2.4) | | |
-| Client library | Send requests to the load balancer over HTTP, semantic merge | | |
-| Monitoring and control UI | See §9 | | |
+| Load balancer | Accept client HTTP requests, forward them to a healthy node (§2.4) | Share of requests answered successfully; end-to-end latency | 99.9995% successful *(paper §6.6)*; p99.9 ≤ 300 ms *(paper §6.1)* |
+| Request router / coordinator | Route requests, run quorum reads and writes | `get` and `put` latency measured at the coordinator | p99.9 ≤ 200 ms *(paper §6.1)* |
+| Gateway (membership) | Register nodes, assign tokens, notify donors, publish ring map (§2.5) | Time for a new ring version to reach every healthy node | ≤ 10 s *(the paper's limit for stale client maps, §6.4)* |
+| Partitioning (ring + virtual nodes) | Map keys to nodes | Share of nodes whose request load is more than 15% from the average | ≤ 20% of nodes, measured right after Q doubles *(paper §6.2; see the note below)* |
+| Replication | Keep N copies per key | Time tokens spend with fewer than N copies after a node is removed | ≤ 10 minutes at the tested size (§1) |
+| Versioning and reconciliation | Vector clocks, syntactic merge | Share of reads that return exactly one version | ≥ 99.94% *(paper §6.3)* |
+| Hinted handoff | Hold and return data for down nodes | Time from a node's recovery until its hints are delivered | 99% within 60 s |
+| Anti-entropy (Merkle trees) | Find and repair replica differences | Time since each token's replicas were last compared | ≤ 10 minutes for every token |
+| Failure detection | Track which peers are down (§7) | Time for a node that is sending requests to a crashed peer to mark it as down | ≤ 1 s |
+| Storage engine | Memtable, flushing, compaction (§2.4) | Local read latency over the last 60 s | p99 ≤ 50 ms *(the paper's example threshold, §6.5)* |
+| Client library | Send requests to the load balancer over HTTP, semantic merge | Share of multi-version reads that are merged and written back | 100% |
+| Monitoring and control UI | See §9 | Age of the data shown | ≤ 30 s |
 
-**To fill:**
-
-- SLIs and SLOs for each component
+**Note on load balance.** We simulated the token scheme in §2.5 with evenly spread requests, counting each node's primary and replica roles. Right after Q doubles (5, 9, 17, or 33 nodes), at most about 4% of nodes were more than 15% from the average. The balance then gets worse until the next doubling, because new nodes hold no replicas (§2.3): at 30 nodes almost every node was off by more than 15%, and the busiest carried about 1.7 times the average. Between doublings we therefore record this SLI but do not enforce the SLO.
 
 ---
 
 ## 9. Monitoring and control UI
 
-**To fill:**
+The paper lets an administrator add and remove nodes from a command line tool or browser (§4.8.1). It does not describe a console, so the details below are ours unless marked.
 
-- What the console shows (ring layout, node health, load per node, hinted-handoff backlog, ...)
-- What actions it allows (add or remove nodes, trigger repair, change N/R/W, ...)
-- Who can use it, and how actions are authorized
+**What the console shows (Default):**
+
+- Ring layout: each token's primary and replicas, and the current ring version
+- Health of each node, and which nodes use an old ring version
+- Request load per node compared with the average, with nodes more than 15% off highlighted *(paper §6.2)*
+- p99.9 latency for `get` and `put`, and the share of successful requests
+- Hints waiting for delivery, time since each token's last anti-entropy run, and token transfers in progress
+- Share of reads returning more than one version
+- Current N, R, and W, as read-only values
+
+**What actions it allows (Default):**
+
+- **Add a node** and **remove a node** *(paper §4.8.1)*. Both go through the gateway.
+- **Run anti-entropy now** for a chosen token.
+- N, R, and W **cannot** be changed from the console. They are set when the cluster is configured.
+
+**Who can use it (Default):**
+
+- There is no login, because the paper assumes a trusted environment without authentication or authorization (§2.1).
+- To limit exposure, the console accepts connections only from the local machine unless configured otherwise.
+- Every action asks for confirmation and is saved with its time in the membership history or the log.
 
 ---
 
 ## 10. Observability
 
-**To fill:**
+The paper does not name any tools, so these defaults are ours. They measure what the paper reports: tail latency, load balance, divergent versions, and background work (§6).
 
-- OpenTelemetry: what is instrumented (metrics, logs, traces) and in which components
-- Prometheus: metrics exported and scrape setup
-- Grafana: dashboards
-- Tracing: following one request through coordinator → replicas
-- Alerts tied to the SLOs in §8
-- Integration with the control console (§9)
+**OpenTelemetry (Default):** the load balancer, gateway, storage nodes, and client library all send metrics, logs, and traces to one OpenTelemetry Collector.
+
+- *Metrics:* every SLI in §8.
+- *Logs:* structured, with the node ID, ring version, and trace ID. Nodes log membership changes, peers going down or up, token transfers, and checksum failures. Values are never logged.
+- *Traces:* every client request, as described below.
+
+**Prometheus (Default):** scrapes the Collector every **15 seconds**. Latencies are exported as histograms with bucket edges at 50, 200, 300, and 500 ms, so the limits in this spec can be checked directly.
+
+**Tracing one request (Default):** the trace ID travels with the request over HTTP and TCP. A trace has one span for each step: load balancer → G → coordinator → each replica → storage engine. Spans record R or W, how many nodes answered, whether a substitute was used, and the number of versions returned. Read repair and hint delivery appear as linked spans. All requests are traced by default, and the sampling rate can be lowered for load tests.
+
+**Grafana dashboards (Default):**
+
+- *Cluster:* success rate, p99.9 latency, request rate, and load balance
+- *Node:* storage latency, memtable size, flushes, compactions, and background work
+- *Replication:* hints waiting, anti-entropy, token transfers, and multi-version reads
+- *Gateway:* ring version, registrations, and time to publish a map
+
+**Alerts (Default):** one alert for each SLO in §8 that stays broken for **5 minutes**, plus immediate alerts when the gateway is unreachable or a checksum fails.
+
+**Console integration (Default):** the console (§9) reads its figures from Prometheus and the ring map from the gateway. It shows active alerts and links to the Grafana dashboards.
 
 ---
 
@@ -323,6 +420,8 @@ Component names come from the mechanisms covered above.
 
 **Integration tests:**
 
+- Substitutes: with a preference-list node down, writes go to the next healthy node clockwise, and the hint is delivered when the node returns.
+- Removing a live node and a dead node: every token returns to N copies, and no data is lost except in the accepted W = 1 crash case (§12).
 - A `put` followed by a `get` through the load balancer.
 - A node joining while the cluster is running, with all existing keys still readable afterwards.
 - Read repair bringing an out-of-date replica up to date.
@@ -339,9 +438,15 @@ Component names come from the mechanisms covered above.
 - No acknowledged write disappears, except in the accepted W = 1 crash case (§12).
 - Deleted items reappearing only through the client's merge policy (§4).
 
-**To fill:**
+**Load and latency tests (Default):** run at the tested size in §1 (30 nodes, N = 3, 1 million keys) at 500 requests per second for one hour, and check the results against the SLOs in §8. The one-hour length, the mix, and the value size are ours.
 
-- Load and latency tests against the SLOs
+- *Baseline:* half `get` and half `put`, 1 KB values, and evenly spread keys.
+- *Popular keys:* the same load, with a few keys receiving most requests.
+- *Large values:* values of up to 1 MB, at a lower request rate.
+- *One node down:* stop one node during the run.
+- *Membership change:* add a node and remove a node during the run.
+
+Load balance is also measured at 17 nodes, right after Q doubles, where its SLO applies (§8).
 
 ---
 
@@ -353,7 +458,21 @@ Notes from converting the slides:
 - *Central gateway:* a deliberate departure from the paper's gossip-based membership (§2.5). It is a single point of failure for membership changes.
 - *W = 1 with no write-ahead log:* a write can be acknowledged while it exists only in one node's memtable. If that node crashes before replicating it, the write is lost even though the client was told it succeeded. This is a known, accepted risk: whoever chooses W = 1 takes it on. A higher W avoids it (§2.4, §3).
 
-**To fill:**
+**What could break?**
 
-- What could break? (e.g., W = 1 and the only acknowledging node dies before replicating)
-- What did we not consider?
+- **Losing acknowledged writes.** With W = 1, one crash can lose a write (above). A power failure that stops all of a token's nodes at once loses everything in their memtables, whatever W is. The paper reduces this risk by having one replica write straight to disk (§6.1) and notes that most services use W above 1, commonly (N, R, W) = (3, 2, 2) (§4.6, §6). We keep W = 1 and accept the risk.
+- **Overloaded primaries.** We send every write to the token's primary. Amazon tried this and dropped it, because uneven load broke its latency targets; any of the top N nodes may coordinate instead (§5 of the paper). We keep the primary because it creates fewer conflicting versions. If the latency SLOs fail with popular keys, this is the first thing to change.
+- **Uneven load between doublings.** New nodes hold no replicas until Q next doubles (see the note in §8).
+- **Losing a substitute.** If a substitute dies before delivering its hints, anti-entropy copies the data from another replica. If no other replica has it, the write is lost.
+- **Gateway outage during a node failure.** The cluster keeps running with fewer copies until the gateway returns and the node can be removed.
+
+**What did we not consider at first?** These came from the paper, and each now has a default:
+
+- Background work competing with client requests (§7)
+- Failure domains (§7)
+- Saving the ring map so the gateway can restart (§2.5)
+
+**Remaining limits we accept:**
+
+- Vector clock truncation uses each node's clock time, so nodes with wrong clocks may drop the wrong pair (§4).
+- Backups and archiving of the whole data set are not covered.
