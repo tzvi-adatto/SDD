@@ -168,9 +168,13 @@ Startup and adding a node use the same algorithm. The first node to register get
     - A timeout means **"outcome unknown"**, not "failed". Some replicas may have stored the write. They keep it, and it spreads to the others as usual.
     - The client can retry. A retry may create a concurrent version, which is reconciled on a later read (§4).
 
-**To fill:**
+**Updating the vector clock:**
 
-- How the coordinator updates the vector clock
+- A vector clock is a list of (node, counter) pairs.
+- The coordinator copies the clock from the request's context and adds 1 to its own counter. If it has no entry yet, it adds one starting at 1. Example: B coordinates a write whose context is [(B, 1)], so the new version gets [(B, 2)].
+- The context is empty only for a new key. To update an existing key, the client must `get` it first and pass back the context.
+- Two versions with the **same clock but different values** are treated as concurrent, and both are kept. This happens when two clients write from the same context through the same coordinator.
+- *Known gap:* if a client has seen only one of those two versions and writes again, its new clock also looks newer than the version it never saw, and that version is dropped.
 
 ---
 
@@ -189,9 +193,7 @@ Startup and adding a node use the same algorithm. The first node to register get
 
 **Read repair.** After answering the client, G compares the versions each replica returned. It sends any replica that was out of date the versions it is missing. This adds no delay to the read.
 
-**To fill:**
-
-- Vector clock growth and truncation policy
+**Vector clock truncation.** Each (node, counter) pair also stores the time it was last updated. When a clock grows past **10 pairs**, the coordinator drops the oldest pair, as the paper does. The cost is that an older version can occasionally look concurrent, so the client gets an extra version to merge.
 
 ---
 
@@ -222,6 +224,8 @@ Before acting on a critical read, the client should show or confirm the fully re
 | Read timeout | 500 ms | §4 |
 | Write timeout | 500 ms | Means "outcome unknown" (§3) |
 | Tokens (virtual nodes) per node | 16 at start | Q doubles as nodes join (§2.5) |
+| Vector clock size limit | 10 pairs | Oldest pair is dropped (§4) |
+| Failure detection | 100 ms reply timeout, down after 3 misses, ping every 1 s | Defaults (§7) |
 | Memtable flush threshold | 64 MB | Default (§2.4) |
 | Compaction trigger | 4 files of similar size | Size-tiered, default (§2.4) |
 
@@ -237,24 +241,35 @@ From the slides:
     - Used to limit what S sends back to X, and for anti-entropy between replicas.
     - *Check against paper: the paper uses hinted handoff for temporary failures and Merkle-tree anti-entropy for replicas that drift or failed for a long time (§4.6–4.7).*
 
+**Failure detection (default).** Each node decides for itself which peers are down, with no cluster-wide agreement:
+
+- If a peer does not reply within **100 ms**, the sender moves on to another node for that request.
+- After **3 missed replies in a row**, the sender marks the peer as down and stops sending it requests. It then pings the peer every **1 second** and marks it as up again when it replies.
+- The load balancer uses the same rules to avoid sending requests to nodes that are down.
+- This only covers temporary failures. It never changes the ring map.
+
+**Coordinator crash in the middle of a request:**
+
+- *Read:* nothing was changed. The load balancer returns a timeout error, and the client retries.
+- *Write:* the client gets a timeout error, which means "outcome unknown" (§3). If the write had reached another replica, it survives and spreads. If it was only in the coordinator's memtable, it is lost.
+
+**Disk or data corruption.** Each block in a file on disk has a checksum, which the node verifies on every read. If a check fails, the node does not answer with that data. It copies the affected key range again from the token's other nodes through anti-entropy.
+
 **To fill:**
 
-- Failure detection: how a node decides a peer is down
-- Membership: handled by the gateway, see §2.5 (node removal still open)
 - Permanent node loss: re-replication and rebalancing
-- Coordinator crash in the middle of a read or write
 - Network partitions: behavior on each side, and what happens when they heal
 - Rack or data center failure: replica placement across failure domains
-- Disk or data corruption
 
 ---
 
 ## 8. Components, SLIs and SLOs
 
-Component names come from the mechanisms covered above. Add any that are missing.
+Component names come from the mechanisms covered above.
 
 | Component | Responsibility | SLIs | SLOs |
 | --- | --- | --- | --- |
+| Load balancer | Accept client HTTP requests, forward them to a healthy node (§2.4) | | |
 | Request router / coordinator | Route requests, run quorum reads and writes | | |
 | Gateway (membership) | Register nodes, assign tokens, notify donors, publish ring map (§2.5) | | |
 | Partitioning (ring + virtual nodes) | Map keys to nodes | | |
@@ -262,12 +277,13 @@ Component names come from the mechanisms covered above. Add any that are missing
 | Versioning and reconciliation | Vector clocks, syntactic merge | | |
 | Hinted handoff | Hold and return data for down nodes | | |
 | Anti-entropy (Merkle trees) | Find and repair replica differences | | |
+| Failure detection | Track which peers are down (§7) | | |
+| Storage engine | Memtable, flushing, compaction (§2.4) | | |
 | Client library | Send requests to the load balancer over HTTP, semantic merge | | |
 | Monitoring and control UI | See §9 | | |
 
 **To fill:**
 
-- Missing components (failure detection, storage engine, ...)
 - SLIs and SLOs for each component
 
 ---
@@ -297,12 +313,34 @@ Component names come from the mechanisms covered above. Add any that are missing
 
 ## 11. Testing
 
+**Unit tests:**
+
+- Hashing: every key maps to exactly one token, before and after Q doubles.
+- Vector clocks: older, newer, concurrent, and same-clock cases, plus truncation.
+- Merkle trees: equal data gives equal roots, and a difference is traced to the right key range.
+- Storage engine: reads return the same result before and after a flush and a compaction, and concurrent versions are kept.
+- Gateway: every token has one primary, no node holds two roles for a token, and Q doubles at the 2nd, 3rd, 5th, and 9th node.
+
+**Integration tests:**
+
+- A `put` followed by a `get` through the load balancer.
+- A node joining while the cluster is running, with all existing keys still readable afterwards.
+- Read repair bringing an out-of-date replica up to date.
+
+**Fault injection:**
+
+- Crash a node, a donor, and a coordinator in the middle of an operation.
+- Stop the gateway and check that reads and writes keep working.
+- Add slow nodes, message loss, and network partitions.
+
+**Consistency checks:**
+
+- Two clients writing from the same context: both versions come back.
+- No acknowledged write disappears, except in the accepted W = 1 crash case (§12).
+- Deleted items reappearing only through the client's merge policy (§4).
+
 **To fill:**
 
-- Unit tests (hashing, vector clocks, Merkle trees, reconciliation)
-- Integration tests (multi-node read and write paths)
-- Fault injection: node crashes, partitions, slow nodes, message loss
-- Consistency checks: conflicting writes, lost updates, deleted data reappearing
 - Load and latency tests against the SLOs
 
 ---
