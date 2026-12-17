@@ -31,9 +31,10 @@ Request and storage times use bucket edges at 5, 10, 25, **50**, 100, 150, **200
 
 | Metric | Type | Labels | From | Measures (design §8) |
 |--------|------|--------|------|----------------------|
-| `dynamo.request.duration` | Histogram, s | `operation`, `result` | Load balancer | End-to-end latency and success rate |
+| `dynamo.request.duration` | Histogram, s | `operation`, `result`, `size` | Load balancer | End-to-end latency and success rate |
 | `dynamo.coordinator.duration` | Histogram, s | `operation`, `result` | Node | Coordinator latency |
 | `dynamo.node.requests` | Counter | `operation`, `role` | Node | Load balance |
+| `dynamo.clock.entries` | Histogram | none | Node | Size of the clock on each write |
 | `dynamo.read.versions` | Counter | `count` (`one`, `many`) | Node | Reads returning exactly one version |
 | `dynamo.storage.read.duration` | Histogram, s | none | Node | Local read latency |
 | `dynamo.ring.publish.duration` | Histogram, s | none | Gateway | Time for a new map to reach every healthy node |
@@ -53,8 +54,9 @@ Request and storage times use bucket edges at 5, 10, 25, **50**, 100, 150, **200
 | `dynamo.client.merges` | Counter | `result` | Client library | "Merge and save" success rate |
 | `dynamo.console.data.age` | Gauge, s | none | Console | Age of the data shown |
 
-`operation` is `get` or `put`. `result` is `ok` or an error code from the [HTTP API](./http-api.md), in lower
-case. `NOT_FOUND`, `INVALID_REQUEST`, and `TOO_LARGE` are correct answers, so they count as successes.
+`operation` is `get` or `put`. `size` is `small` for values up to 100 KB and `large` above that; latency targets use only
+`small`. `dynamo.clock.entries` has bucket edges at 1, 2, 5, 10, 20, 50, and 100. `result` is `ok` or an error code from the [HTTP API](./http-api.md), in lower
+case. `dynamo.client.merges` also uses `merge_failed` when the application's merge function fails. `NOT_FOUND`, `INVALID_REQUEST`, and `TOO_LARGE` are correct answers, so they count as successes.
 
 ## Traces
 
@@ -97,7 +99,7 @@ Grafana loads these from `ops/grafana/` at startup, with Prometheus and Jaeger a
 |-----------|--------|
 | Cluster | Success rate, p99.9 latency, request rate, load per node against the average |
 | Node | Storage latency, memtable size, flushes, compactions, background work |
-| Replication | Hints waiting, repair age, transfers, reads with several versions |
+| Replication | Hints waiting, repair age, transfers, reads with several versions, clock size |
 | Gateway | Ring version by node, publish time, tokens below N copies |
 
 Latency panels mark their SLO with a line.
@@ -109,24 +111,27 @@ Nothing is sent by email or chat.
 
 | Alert | Fires when | Wait |
 |-------|------------|------|
-| `RequestSuccessLow` | Success rate over 1 hour is below 99.9995% | 5 min |
-| `RequestLatencyHigh` | Less than 99.9% of requests finish within 300 ms | 5 min |
+| `RequestSuccessLow` | `get` or `put` failures use up the 99.99% target's error budget too fast (design §8.3) | Its windows |
+| `RequestLatencyHigh` | `get` or `put` requests over 300 ms use up the 99.9% target's error budget too fast (design §8.3) | Its windows |
 | `CoordinatorLatencyHigh` | Less than 99.9% finish within 200 ms | 5 min |
 | `StorageReadSlow` | Less than 99% of local reads finish within 50 ms | 5 min |
 | `RingPublishSlow` | A new map takes over 10 s to reach every healthy node | 5 min |
 | `LoadUnbalanced` | Over 20% of nodes are more than 15% from the average load | 5 min |
 | `ReplicationDegraded` | A token has had fewer than N copies for over 10 minutes after a removal | 5 min |
+| `VectorClocksLarge` | Less than 99.9% of writes have a clock of 10 entries or fewer | 5 min |
 | `VersionConflictsHigh` | Less than 99.94% of reads return one version | 5 min |
 | `HintDeliverySlow` | Less than 99% of deliveries finish within 60 s | 5 min |
 | `RepairOverdue` | A token was last compared over 10 minutes ago | 5 min |
 | `FailureDetectionSlow` | Marking a peer down takes over 1 s | 5 min |
-| `MergeFailuresHigh` | "Merge and save" success over 1 hour is below 99.9995% | 5 min |
+| `MergeFailuresHigh` | "Merge and save" success over 1 hour is below 99.99%, leaving out `merge_failed` | 5 min |
 | `ConsoleDataOld` | Console data is over 30 s old | 5 min |
 | `GatewayUnreachable` | Any node cannot reach the gateway | None |
 | `StorageCorruption` | A checksum fails | None |
 
-- Success rates use a 1-hour window. Over 5 minutes at 500 requests per second, a single failure would already
-  break a 99.9995% target.
+- `RequestSuccessLow` and `RequestLatencyHigh` each have a fast rule (14.4 times the budget over 1 hour and 5 minutes) and a
+  slow rule (6 times over 6 hours and 30 minutes), told apart by a `speed` label. A rule fires while both of its windows
+  are over the limit. With very few requests, a single failure can set one off.
+- Freshness, convergence, and durability are measured only in test runs, so they have no alert (design §8.4).
 - "None" still allows for the 5-second export and 15-second scrape.
 - If Prometheus or the Collector stops, alerts stop too. The console then shows its data as out of date.
 

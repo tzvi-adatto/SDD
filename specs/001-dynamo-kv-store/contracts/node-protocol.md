@@ -13,13 +13,15 @@ All numbers are big-endian.
 | Length | 4 bytes | Bytes after this field; at most 8 MB |
 | Protocol version | 1 byte | 1. Other versions close the connection |
 | Type | 1 byte | See below |
+| More | 1 byte | 1 if another frame continues this body, otherwise 0 |
 | Request ID | 8 bytes | Chosen by the sender; replies repeat it |
 | Ring version | 8 bytes | The sender's; 0 if it has no ring map |
 | Time left | 4 bytes | Milliseconds until the request expires; 0 means no limit |
 | Trace context | 25 bytes | Trace ID, span ID, and flags; all zeros if there is no trace |
 | Body | Variable | Byte arrays and text have a 4-byte length first |
 
-Replies may arrive in any order.
+Replies may arrive in any order. A body over the limit is sent in several frames with the same request ID, and `More` is
+0 only in the last one (DU-17).
 
 ## Messages
 
@@ -42,7 +44,7 @@ Replies may arrive in any order.
 | `PUSH_NODES` | Gateway → load balancer | node list (DU-4) | `OK` |
 | `START_TRANSFER` | Gateway → source node | token, target | `ACCEPTED`, then `OK` when the copy is complete |
 | `TRANSFER_CHUNK` | Source → target | token, keys and versions | `OK` |
-| `ADD_NODE`, `REMOVE_NODE`, `REPAIR_TOKEN`, `GET_STATUS` | Console → gateway | As in the console API | Result |
+| `ADD_NODE`, `REMOVE_NODE`, `REPAIR_TOKEN`, `GET_STATUS` | Console → gateway | As in the console API. `REMOVE_NODE` carries the node ID and whether the node is lost (DU-16) | Result |
 
 ## Error replies
 

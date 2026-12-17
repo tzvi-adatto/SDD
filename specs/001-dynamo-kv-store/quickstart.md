@@ -43,6 +43,20 @@ Use the same context, from one new get, in both puts.
 **Expected**: the get returns two versions and one context. Putting a merged value with that context leaves one
 version. The client library does this with `mergeAndSave`.
 
+Now do the same with the sample client. Run `bin/dynamo-cart groceries` in two terminals, A and B:
+
+| Step | Terminal | Type | Expected |
+|------|----------|------|----------|
+| 1 | A | `add milk` | Saved |
+| 2 | B | `show` | milk |
+| 3 | A | `add eggs`, then `add tea` | Saved twice |
+| 4 | B | `add bread`, without `show` first | Saved, using B's old context |
+| 5 | A | `show` | Two versions: "eggs, milk, tea" and "bread, milk" |
+| 6 | A | `merge` | bread, eggs, milk, tea |
+| 7 | B | `show` | bread, eggs, milk, tea |
+
+If a `show` does not include the latest change yet, wait a moment and repeat it.
+
 ## 4. Stricter read (Story 5)
 
 ```sh
@@ -107,7 +121,7 @@ Metrics, dashboards, and alerts are defined in [telemetry.md](./contracts/teleme
 | `mvn test` | Unit tests |
 | `mvn verify` | Unit, integration, and fault tests |
 | `ops/check.sh` | Collector and Prometheus settings, and alert rule tests (needs Docker) |
-| `mvn verify -Pload` | One-hour load runs against SC-001 to SC-003 and SC-009, plus the failure and membership runs |
+| `mvn verify -Pload` | One-hour load runs against SC-001 to SC-003, SC-009, SC-014, and SC-015, plus the failure and membership runs |
 
 The load run needs about 20 GB of free disk space and an otherwise idle machine. Its report is written to
 `system-tests/target/load-report/`.

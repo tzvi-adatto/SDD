@@ -71,7 +71,8 @@ already decides something.
 - **Rationale**: Concurrent versions of a key can be in different files, so stopping at the first match could
   miss one.
 - **Alternatives considered**: Reading old versions on every write so that the newest file is complete, which
-  makes writes slower.
+  makes writes slower. DU-12 later made the coordinator read the stored versions before each write anyway, to choose the
+  clock entry. Only the coordinator pays this cost, not the other replicas, and the load runs measure it.
 
 ### 9. Monitoring tools
 
@@ -114,3 +115,38 @@ the design sections shown below.
 | DU-11 | §10 | Four latency bucket edges are enough to check the limits but give poor p99.9 estimates | Keep 50, 200, 300, and 500 ms, and add 5, 10, 25, 100, 150, 250, and 400 ms |
 
 DU-2 and DU-3 matter most, because without them a join could hide or lose acknowledged writes.
+
+Two more were approved on 2026-12-17, after the client requirements were reviewed:
+
+| ID | Design | Gap | Rule |
+|----|--------|-----|------|
+| DU-12 | §3, §4 | With one clock entry per node, a write from an old or empty context could look older than the stored version. It was dropped after the client was told it succeeded | The coordinator continues its entry only when the context holds its latest counter for the key. Otherwise it starts a new entry |
+| DU-13 | §8 | No program showed an application using the store | Add a small command-line shopping cart built on the client library |
+
+**DU-12 check**: in a simulation of one key with stale contexts, crashes, deleted hints, and lost messages, the old
+rule wrongly dropped a write in all 8,000 random runs. The new rule did so in none.
+
+**DU-12 alternatives considered**:
+
+- *Give every write its own ID, separate from its context (dotted version vectors).* This works only if nodes always
+  send all versions of a key together, or if contexts list extra IDs. Ours send single versions during repair.
+- *Reject writes that have an old context.* This breaks the goal that the store is always writable.
+
+Six more were approved on 2026-12-17, after `/speckit-analyze`:
+
+| ID | Design | Gap | Rule |
+|----|--------|-----|------|
+| DU-14 | §4 | Dropping clock entries past 10 meant that a merge of more than 10 versions never finished, and that a key could stay in conflict after 10 restarts of its coordinator | Entries are never dropped. Clock size is measured |
+| DU-15 | §2.3, §2.5 | With fewer than N nodes, a donor's copy is still needed, but donors were told to delete it | A donor that still has a role for the token keeps its copy |
+| DU-16 | §2.5 | Running and lost nodes are removed differently, but the gateway could not tell which was which | The administrator says whether the node is lost. The gateway refuses if it still answers |
+| DU-17 | §2.4 | Several large conflicting versions do not fit in one 8 MB message | Large messages are sent in several frames |
+| DU-18 | §2.3, §2.5 | A postponed copy would have blocked publishing, retries had no interval, and joins could move replicas between existing nodes | The map may be published with a postponed copy missing, retries run every 60 seconds, and a join moves replicas only to the new node |
+| DU-19 | §8 | The two authors had written different service targets | Combined: client-focused service targets and budget-based alerts from one, component targets and the 500 ms timeout from the other, and 99.99% success |
+
+**DU-14 check**: in simulation with the 10-entry limit, 11 conflicting versions always left 2 after a merge, and 20 left
+11, however often they were merged. Without the limit, 6,000 random runs wrongly dropped no write. *Alternative
+considered*: keeping the limit and comparing only the entry that each version wrote itself. It let merges finish but
+wrongly dropped a write in 35 of 6,000 runs.
+
+**DU-18 check**: in 60 simulated clusters growing to 33 nodes, moving replicas only to the new node gave the same load
+balance as moving them between any nodes.

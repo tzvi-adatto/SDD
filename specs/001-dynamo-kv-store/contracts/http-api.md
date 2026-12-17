@@ -31,7 +31,7 @@ passed back unchanged.
 | Input | Where | Rule |
 |-------|-------|------|
 | Value | Request body, raw bytes | 0 to 1,048,576 bytes |
-| `X-Dynamo-Context` | Header, optional | Context from a `get` or `put`. Leave it out only for a new key |
+| `X-Dynamo-Context` | Header, optional | Context from a `get` or `put`. Leave it out only for a new key. If it is missing or out of date and the key exists, the value is kept as a concurrent version |
 
 **200**: `{ "context": "AQIDBQ" }`, the context of the new version.
 
@@ -64,10 +64,11 @@ Every request ends within 500 ms plus network time to the client.
 | `GET /` | The console page |
 | `GET /api/status` | Node health, load, latency, success rate, hints, repairs, transfers, alerts, N/R/W, and the age of the data |
 | `GET /api/ring` | Ring version, and each token's primary and replicas |
-| `POST /api/nodes` | Starts a node on this machine. Optional body: `{ "failureDomain": "rack-1" }`. Returns 202 and the node ID |
-| `DELETE /api/nodes/{nodeId}` | Starts removal. Returns 202 |
+| `POST /api/nodes` | Starts a node on this machine. Optional body: `{ "failureDomain": "rack-1" }`. Uses a new data folder `node-<number>` next to the gateway's. Returns 202 and the node ID once the node has registered |
+| `DELETE /api/nodes/{nodeId}` | Starts the removal of a running node. Returns 202 |
+| `DELETE /api/nodes/{nodeId}?lost=true` | Starts the removal of a permanently lost node. Returns 202, or 409 if the node still answers (DU-16) |
 | `POST /api/tokens/{token}/repair` | Starts anti-entropy for one token. Returns 202 |
-| `GET /api/changes` | Membership history and console actions, newest first |
+| `GET /api/changes` | Membership history, including repairs, newest first |
 
 - Requests that change something must carry the header `X-Dynamo-Confirm: yes`. The page sends it after the
   administrator confirms. It also stops other websites from triggering actions through the browser.

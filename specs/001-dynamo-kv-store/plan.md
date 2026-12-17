@@ -49,9 +49,9 @@ nodes
 |------|-----------------|--------------|
 | Plan cites the relevant design sections (Workflow) | Pass | Pass: see the component table below |
 | No dependency on an unresolved **To fill** item (II) | Pass: none remain | Pass |
-| Plan agrees with `design_spec.md` (II) | Pass | Pass: planning found eleven details the design did not cover. They were approved on 2026-12-15 and added to `design_spec.md` (DU-1 to DU-11 in [research.md](./research.md#design-updates)) |
+| Plan agrees with `design_spec.md` (II) | Pass | Pass: planning found eleven details the design did not cover. They were approved on 2026-12-15 and added to `design_spec.md` (DU-1 to DU-11 in [research.md](./research.md#design-updates)). DU-12 to DU-19 were added the same way on 2026-12-17 |
 | Documentation work is included (I, Workflow) | Pass | Pass: see "Documentation" below |
-| Departures from the paper are labeled (I) | Pass | Pass: the plan adds no unlabeled departure |
+| Departures from the paper are labeled (I) | Pass | Pass: the plan adds no unlabeled departure; DU-12 and DU-14 are labeled in design §3 and §4 |
 
 No violations need justification, so Complexity Tracking is omitted.
 
@@ -62,6 +62,7 @@ All packages are under `dynamo`.
 | Component | Package | Design | Requirements |
 |-----------|---------|--------|--------------|
 | Client library | `client` | §4, §8 | FR-001, FR-015, FR-015a |
+| Sample client | `sample` | §8 | FR-015b |
 | Load balancer | `lb` | §2.4, §7 | FR-002 to FR-005, FR-017 |
 | Coordinator | `node.coordinator` | §2.4, §3–5 | FR-005, FR-008, FR-009, FR-013, FR-016, FR-018 |
 | Ring map and substitute walk | `ring` | §2.2, §2.3 | FR-006, FR-018 |
@@ -95,6 +96,7 @@ specs/001-dynamo-kv-store/
 ├── contracts/
 │   ├── http-api.md          # Client API and console API
 │   ├── client-library.md    # Java client
+│   ├── sample-client.md     # Command-line shopping cart
 │   ├── node-protocol.md     # TCP messages
 │   ├── telemetry.md         # Metrics, traces, logs, dashboards, alerts
 │   └── cli-and-config.md    # Commands and settings
@@ -105,8 +107,12 @@ specs/001-dynamo-kv-store/
 
 ```text
 pom.xml                      # Parent build, pinned versions
+bin/                         # Launchers: dynamo and dynamo-cart
 client/                      # Client library; does not depend on server code
 ├── src/main/java/dynamo/client/
+└── src/test/java/
+sample-client/               # Command-line shopping cart; depends only on client/
+├── src/main/java/dynamo/sample/
 └── src/test/java/
 server/                      # Load balancer, gateway, storage node, console
 ├── src/main/java/dynamo/
@@ -125,9 +131,9 @@ ops/                         # Monitoring tools
 docs/components/             # One page per component
 ```
 
-**Structure Decision**: One Maven build with three modules. The client is separate so that applications do
-not pull in the server. All server roles share one module and one program because they share the transport,
-ring map, and telemetry code. System tests are separate because they use both.
+**Structure Decision**: One Maven build with four modules. The client is separate so that applications do
+not pull in the server. The sample client is separate to prove that an application needs only the library. All server roles share one module and one program because they share the transport,
+ring map, and telemetry code. System tests are separate because they use all three other modules.
 
 ## Build Order
 
@@ -139,7 +145,7 @@ Each step ends with a working demonstration of its user story.
    registers nodes and assigns tokens while the cluster is empty.
 3. **Story 2, failures**: failure detection, substitutes, hinted handoff, anti-entropy, corruption recovery,
    node restart, and gateway restart.
-4. **Story 3, conflicts**: read repair, "merge and save", and the set example.
+4. **Story 3, conflicts**: read repair, "merge and save", the set example, and the sample client.
 5. **Story 4, grow and shrink**: token transfer, replica evening, donor failure, and removal.
 6. **Story 5, stricter reads**: per-request R.
 7. **Story 6, monitoring**: the console, the remaining dashboard panels, and a check that every SLO has a
@@ -168,7 +174,8 @@ This section covers FR-039.
 | Risk | Response |
 |------|----------|
 | One laptop runs all 30 nodes, so they compete for processor and disk time | Low-pause garbage collector, background work limit, and a report of machine load with every result |
-| 99.9995% success allows only 9 failures in 1.8 million requests | Measure it in the baseline run only (SC-002), and report every failure with its trace |
+| 99.99% success allows only 180 failures in 1.8 million requests | Measure it in the baseline run only (SC-002), and report every failure with its trace |
+| Each write reads the key's stored versions first (DU-12), and clocks have no size limit (DU-14) | Track coordinator latency and clock size in every load run |
 | Sending all writes to the primary may miss the latency target with popular keys (design §12) | Measure in the popular-keys run; changing it needs a design change first |
 | Recording every trace at full load would overload Jaeger and slow the cluster | Lower the sampling rate in load runs; metrics still count every request |
 | The storage engine is the largest piece of custom code | Build it first in Story 1 and test it against a simple in-memory model with random operations |

@@ -7,6 +7,8 @@ Covers FR-007, FR-033, FR-036, and design §2.5 and §6. Tags such as (DU-1) ref
 
 `bin/dynamo <command> [--config file] [options]`
 
+The sample client is a separate program, `bin/dynamo-cart`. See [sample-client.md](./sample-client.md).
+
 | Command | What it does | Options |
 |---------|--------------|---------|
 | `cluster` | Runs a gateway, load balancer, console, and nodes in one process | `--nodes 3`, `--data-dir ./data` |
@@ -19,6 +21,7 @@ Covers FR-007, FR-033, FR-036, and design §2.5 and §6. Tags such as (DU-1) ref
   to disk first.
 - Exit codes: 0 for a normal stop, 1 for a startup failure, and 2 for bad options or settings.
 - `cluster` restarts existing nodes when it finds their data. `--nodes` then starts only the missing ones.
+- `cluster` keeps its data in `gateway/`, `lb/`, and `node-1/`, `node-2/`, and so on, inside `--data-dir`.
 
 ## Settings
 
@@ -35,7 +38,7 @@ a clear message.
 | `peer.down.after.misses` | 3 | Missed replies before a peer is marked down |
 | `peer.ping.interval.ms` | 1000 | How often a down peer is checked |
 | `ring.tokens.min.per.node` | 16 | Q doubles when the average would fall below this |
-| `clock.max.entries` | 10 | Larger clocks detect order better but take more space |
+| `transfer.retry.interval.ms` | 60000 | How often a postponed token transfer is tried again |
 | `value.max.bytes` | 1048576 | Largest value |
 | `key.max.bytes` | 1024 | Largest key |
 | `storage.memtable.bytes` | 67108864 | Memtable size that triggers a flush. Larger means fewer files but more data lost in a crash |

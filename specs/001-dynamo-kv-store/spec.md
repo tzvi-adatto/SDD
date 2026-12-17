@@ -37,6 +37,19 @@ stay in the design spec.
 - Q: Should a new node take replicas when it joins? → A: Yes. Replicas are evened out on every join, not only
   when Q doubles.
 
+### Session 2026-12-17
+
+- Q: What happens when a client writes with an out-of-date or empty context to a key that already exists? → A:
+  The write is kept as a concurrent version. The earlier clock rule could drop it after reporting success, so the
+  rule was changed (DU-12 in research.md).
+- Q: Is a program that uses the store part of the project? → A: Yes, one small sample client: a command-line
+  shopping cart built on the client library (DU-13 in research.md).
+- Q: The authors wrote two versions of the service targets. Which applies? → A: A combination (DU-19 in
+  research.md). Service targets are set on what clients experience, success is 99.99%, and the request timeout
+  stays at 500 ms.
+- Q: Should the fixes from the consistency analysis (DU-14 to DU-18 in research.md) be adopted? → A: Yes. They
+  are recorded in `design_spec.md`.
+
 ## User Scenarios & Testing *(mandatory)*
 
 Three kinds of people use the system:
@@ -63,12 +76,12 @@ through the load balancer, and confirm that all three nodes end up holding each 
 1. **Given** a running three-node cluster, **When** the developer puts a new key with an empty
    context and then gets it, **Then** the stored value comes back with a context.
 2. **Given** an existing key, **When** the developer gets it and puts a new value with the returned
-   context, **Then** once the update has spread, a get returns only the new value.
+   context, **Then** once the update has spread (within 1 second without failures), a get returns only the new value.
 3. **Given** a key that was never stored, **When** the developer gets it, **Then** the answer is
    "not found", which is distinguishable from an error.
-4. **Given** a value over 1 MB or a key over 1 KB, **When** the developer puts it, **Then** the request
+4. **Given** a value over 1 MB, a key over 1 KB, or an empty key, **When** the developer puts it, **Then** the request
    is rejected with a clear error and nothing is stored.
-5. **Given** a successful put and no failures, **When** the update has had time to spread, **Then** all
+5. **Given** a successful put and no failures, **When** 1 second has passed, **Then** all
    N nodes in the token's preference list hold it.
 6. **Given** a successful put returned a new context, **When** the developer puts again with that context
    and no other client has written the key, **Then** the second value replaces the first without creating
@@ -136,6 +149,10 @@ write a merged value, and confirm that the next get returns only the merged valu
    **Then** nothing is merged or saved, and later gets still return those versions.
 7. **Given** a get returned several concurrent versions, **When** the application calls "merge and save",
    **Then** one merged value is stored that replaces all of them, and a new context is returned.
+8. **Given** client A has updated a key twice since client B last read it, **When** client B puts with its old
+   context, **Then** a later get returns both A's latest value and B's value.
+9. **Given** two sample client sessions are open on the same cart, **When** each adds a different item without
+   reloading, **Then** both see a conflict when they next show the cart, and a merge keeps both items.
 
 ---
 
@@ -153,7 +170,7 @@ requests. Confirm that every key stays readable and every token returns to N cop
 **Acceptance Scenarios**:
 
 1. **Given** a running cluster, **When** a node starts and registers, **Then** it receives its share of
-   tokens and replicas, every key stays readable throughout, and no other data moves.
+   tokens and replicas, every key stays readable throughout, and no data moves between existing nodes.
 2. **Given** a node giving up tokens fails during a join, **When** the retry also fails, **Then** a
    replica supplies the data instead and the join completes.
 3. **Given** a running node, **When** the administrator removes it, **Then** it keeps serving until its
@@ -166,6 +183,10 @@ requests. Confirm that every key stays readable and every token returns to N cop
    **When** the join finishes, **Then** the new holder has that write.
 7. **Given** a node restarts after an outage, **When** it registers again, **Then** it keeps its tokens and
    replicas and receives the writes it missed.
+8. **Given** a cluster of one node that already holds data and N = 3, **When** two more nodes join, **Then** all three
+   nodes hold every key.
+9. **Given** a node that still answers, **When** the administrator tries to remove it as lost, **Then** the request is
+   refused and nothing changes.
 
 ---
 
@@ -209,7 +230,7 @@ appear, and that one request's path can be followed from the load balancer to ea
    30 seconds.
 2. **Given** a completed request, **When** the operator opens its trace, **Then** each step, its duration,
    and any substitute used are visible.
-3. **Given** a service target has been missed for 5 minutes, **When** the operator checks alerts, **Then**
+3. **Given** a target is missed for as long as design §8.3 allows, **When** the operator checks alerts, **Then**
    an alert names that target.
 4. **Given** the administrator chooses to add a node, remove a node, or repair a token, **When** they
    confirm, **Then** the action runs and is recorded with its time.
@@ -221,14 +242,17 @@ appear, and that one request's path can be followed from the load balancer to ea
 - **The only node to acknowledge a write crashes first**: with W = 1 the write can be lost (accepted
   risk, design §2.4).
 - **A client retries after "outcome unknown"**: this may create a concurrent version, which is merged
-  later (design §3).
-- **A client writes after seeing only one of two same-clock versions**: the unseen version can be
-  dropped (known gap, design §3).
+  later (design §3). A get that shows the new value proves that the write was stored. A get that does not show it
+  proves nothing, because the write may still spread.
+- **A client writes with an out-of-date or empty context**: the write is kept as a concurrent version, never
+  dropped as old (design §3).
 - **No reachable node holds the key during a partition**: the client gets "not found" even if the other
-  side has it (design §7).
+  side has it (design §7). If the client then writes the key as new, both versions are kept as concurrent after the
+  partition heals.
 - **Too few nodes answer a read**: after 500 ms the read fails with an error (design §4).
 - **The cluster has fewer than N nodes**: tokens have as many copies as the cluster allows, and missing
-  copies are added as nodes join (design §2.3).
+  copies are added as nodes join (design §2.3). With fewer than R nodes, writes succeed but reads fail, so a cluster
+  with the default R = 2 needs at least two nodes to be read.
 - **No node holding a token responds during a join**: the token stays where it is, the node joins with
   its other tokens, and the transfer is retried later (design §2.5).
 - **A removed or failed donor returns with old data**: it syncs before deleting anything (design §2.5).
@@ -236,10 +260,18 @@ appear, and that one request's path can be followed from the load balancer to ea
 - **The merge function fails**: "merge and save" returns an error, nothing is stored, and the concurrent
   versions remain (follows from FR-015).
 - **A new concurrent version arrives during "merge and save"**: the merged value does not replace it, and a
-  later get returns both (design §3, §4).
+  later get returns both (design §3, §4). The application can merge again, with no limit on attempts. Each merge
+  replaces every version it read, so versions do not pile up.
+- **The client reads right after writing**: the get may return the previous value until the update has spread. A
+  read with R = 3 avoids this when N = 3 and W = 1 (design §3, §5).
+- **A node stops answering during a normal removal**: the removal waits until the node returns or the administrator
+  marks it as lost (design §2.5).
+- **A key has many large conflicting versions**: all are returned, but the read may exceed 500 ms and fail
+  (design §12).
 - **A write times out**: no new context is returned, so the application gets the key again before its next
   update (design §3).
-- **A deleted item returns after a merge**: accepted, because merging favors keeping data (design §4).
+- **A deleted item returns after a merge**: accepted, because merging favors keeping data (design §4). The
+  application removes the item again with a new put.
 
 ## Requirements *(mandatory)*
 
@@ -250,8 +282,9 @@ appear, and that one request's path can be followed from the load balancer to ea
 - **FR-001**: Clients MUST be able to `get(key)`, receiving every version that could not be reconciled
   plus one context, and to `put(key, context, object)`. A successful `put` MUST return the new version's
   context (design §1, §3, §4).
-- **FR-002**: Keys and values MUST be treated as uninterpreted bytes. A `put` with a key over 1 KB or a
-  value over 1 MB MUST be rejected before anything is stored (design §1).
+- **FR-002**: Keys and values MUST be treated as uninterpreted bytes. A `put` with an empty key, a key
+  over 1 KB, or a value over 1 MB MUST be rejected by
+  the load balancer before anything is stored (design §1).
 - **FR-003**: Clients MUST reach the cluster only through the load balancer, over HTTP, and MUST NOT need
   to know which nodes hold a key (design §2.4).
 - **FR-004**: Responses MUST distinguish success, not found, invalid request, read failure, write outcome
@@ -274,8 +307,9 @@ appear, and that one request's path can be followed from the load balancer to ea
 **Versions and conflicts**
 
 - **FR-010**: Every version MUST carry a vector clock that the system uses to tell older, newer, and
-  concurrent versions apart. Versions with the same clock but different values MUST be treated as
-  concurrent (design §3).
+  concurrent versions apart. A version MUST be dropped as older only
+  if the writer of a newer version had seen it. A write with an out-of-date or empty context MUST be kept as a
+  concurrent version (design §3).
 - **FR-011**: Reads MUST automatically drop versions that vector clocks prove to be causally older, with
   no action by the application, and MUST return all concurrent versions.
   The cluster MUST NOT merge them itself (design §4).
@@ -283,13 +317,17 @@ appear, and that one request's path can be followed from the load balancer to ea
   context covers (design §4).
 - **FR-013**: After answering a read, the system MUST send missing versions to replicas that returned
   out-of-date data (design §4).
-- **FR-014**: A vector clock that grows past 10 entries MUST drop its oldest entry (design §4).
+- **FR-014**: Vector clock entries MUST NOT be dropped, however large the clock grows, and clock size MUST be measured
+  (design §4, §8.2).
 - **FR-015**: A client library MUST be provided that sends requests and offers a "merge and save"
   operation. The operation combines concurrent versions by calling a merge function supplied by the
   application, stores the result, and returns the new context. It MUST run only when the application
   calls it (design §4, §8).
 - **FR-015a**: The client library MUST include one example merge function for sets, such as shopping carts,
   that keeps every item found in any version (design §4).
+- **FR-015b**: A small command-line sample client MUST be provided that uses only the client library. It MUST let a
+  user show a shopping cart, add and remove items, and merge conflicting carts, and it MUST tell the user what
+  happened for every result in FR-004 (design §8).
 
 **Stricter reads**
 
@@ -312,7 +350,8 @@ appear, and that one request's path can be followed from the load balancer to ea
   and MUST be recovered from another node (design §7).
 - **FR-022**: During a network partition, each side MUST keep accepting writes, and MUST keep answering
   default reads when at least R of its nodes are reachable (design §7).
-- **FR-023**: Background work MUST slow down when it threatens client request speed (design §7).
+- **FR-023**: Background work MUST slow down as a node's 99th percentile storage read time over the last 60 seconds
+  approaches 50 ms (design §7).
 
 **Local storage**
 
@@ -326,16 +365,18 @@ appear, and that one request's path can be followed from the load balancer to ea
 - **FR-026**: One gateway MUST keep the official, versioned ring map, accept node registrations, and
   publish every change to all nodes. It MUST NOT be needed to serve reads and writes (design §2.5).
 - **FR-027**: A joining node MUST receive about an equal share of tokens, chosen at random, and of replicas,
-  taken from the nodes holding the most. The number of tokens MUST double whenever the average would fall below 16 per node (design §2.5).
+  taken from the nodes holding the most. A join MUST NOT move data between existing nodes. The number of tokens MUST double whenever the average would fall below 16 per node (design §2.5).
 - **FR-028**: Old holders MUST keep a token's data until the new ring map is published and a final comparison
-  shows that the new holder has everything (design §2.3, §2.5).
+  shows that the new holder has everything. A donor that still has a role for the token MUST keep its copy (design
+  §2.3, §2.5).
 - **FR-028a**: One join MUST give each token at most one new holder (design §2.3).
-- **FR-029**: If a donor fails twice during a transfer, the token's replicas MUST be tried in turn (design
-  §2.5).
+- **FR-029**: If a donor fails twice during a transfer, the token's replicas MUST be tried in turn. If
+  none can supply the data, the transfer MUST be retried every 60 seconds (design §2.5).
 - **FR-029a**: A node MUST have a permanent ID. When it registers again after an outage with an ID in the ring
   map, it MUST keep its tokens and replicas (design §2.5).
 - **FR-030**: Nodes MUST be removed only by an explicit administrator action, and removal MUST restore N
-  copies of every affected token when at least N nodes remain (design §2.5).
+  copies of every affected token when at least N nodes remain. The administrator MUST say whether the node is lost,
+  and the gateway MUST refuse that if the node still answers (design §2.5).
 - **FR-031**: The gateway MUST recover the ring map after a restart, including when its own saved copy is
   lost (design §2.5).
 - **FR-032**: A node using an old ring map MUST be told that it is out of date and MUST get the latest map
@@ -352,9 +393,9 @@ appear, and that one request's path can be followed from the load balancer to ea
   console. Each action MUST ask for confirmation and be recorded (design §9).
 - **FR-036**: The console MUST accept only local connections unless configured otherwise (design §9).
 - **FR-037**: Every component MUST report metrics, logs, and traces as described in design §10, covering
-  every indicator in design §8. Logs MUST NOT contain stored values.
-- **FR-038**: An alert MUST be raised when a target in design §8 is missed for 5 minutes, and immediately
-  when the gateway is unreachable or data corruption is found (design §10).
+  every indicator in design §8 that is measured live. Logs MUST NOT contain stored values.
+- **FR-038**: An alert MUST be raised when a live target in design §8 is missed, using the rules in design §8.3,
+  and immediately when the gateway is unreachable or data corruption is found (design §10).
 
 **Documentation**
 
@@ -367,7 +408,8 @@ appear, and that one request's path can be followed from the load balancer to ea
   history. A key may have several concurrent versions.
 - **Context**: information returned by `get`, `put`, and "merge and save", and passed to the next `put`,
   identifying the versions being updated. Clients do not interpret it.
-- **Vector clock**: a list of (node, counter) pairs, each with the time it was last updated.
+- **Vector clock**: a list of (entry ID, counter) pairs. An entry ID names the
+  node that created the entry and is never reused.
 - **Token**: one of Q equal ranges of the ring. It has one primary and N−1 replicas.
 - **Preference list**: the primary and replicas of a token.
 - **Node**: a storage member of the cluster, with an address and an optional failure domain.
@@ -382,21 +424,26 @@ appear, and that one request's path can be followed from the load balancer to ea
 Unless stated otherwise, these are measured with 30 nodes, N = 3, 1 million keys, and 500 requests per
 second for one hour (design §1, §11).
 
-- **SC-001**: 99.9% of reads and writes finish within 300 ms, as seen by the client.
-- **SC-002**: 99.9995% of requests succeed in the baseline run.
+- **SC-001**: 99.9% of reads and 99.9% of writes with values up to 100 KB finish within 300 ms, as seen by the client.
+- **SC-002**: 99.99% of reads and 99.99% of writes succeed in the baseline run.
 - **SC-003**: At least 99.94% of reads in the baseline run return exactly one version.
 - **SC-004**: With one node stopped, clients can still read and write every key.
 - **SC-005**: After a node recovers, 99% of the data held for it is delivered within 60 seconds.
 - **SC-006**: In consistency tests, no acknowledged write disappears, apart from the accepted cases in
-  design §3 and §12.
+  design §12.
 - **SC-007**: Every existing key stays readable while a node joins and while a running node is removed.
 - **SC-008**: Every token has N copies again within 10 minutes of a node's removal.
 - **SC-009**: In the baseline run and after a node joins, no more than 20% of nodes carry a load over 15% away from the average.
 - **SC-010**: Stopping the gateway causes no read or write to fail while no membership change is in
   progress.
 - **SC-011**: Operators see a node failure in the console within 30 seconds.
-- **SC-012**: Someone new to the project can start a three-node cluster and complete a put and a get using
-  only the project's documentation.
+- **SC-012**: Someone new to the project can start a three-node cluster and complete a put, a get, and an
+  update using only the project's documentation.
+- **SC-013**: Using only the project's documentation, someone new to the project can create a conflict with two
+  sample client sessions and merge it without losing an added item.
+- **SC-014**: In the baseline run, 99.9% of reads sent 1 second after an acknowledged write return that write or a
+  newer one.
+- **SC-015**: In the baseline run, 99.9% of acknowledged writes are on all N preference-list nodes within 5 minutes.
 
 ## Assumptions
 
