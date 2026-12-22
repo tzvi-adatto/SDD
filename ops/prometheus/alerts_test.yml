@@ -1,0 +1,132 @@
+# Tests for alerts.yml. Run them with ops/check.sh.
+# Series values use promtool's notation: "0+10x120" starts at 0 and adds 10 at each of 120 steps of 15 seconds.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  # Healthy traffic, plus client mistakes, which do not count: no alert.
+  - interval: 15s
+    input_series:
+      - series: 'dynamo_request_duration_seconds_count{operation="get",result="ok",size="small"}'
+        values: '0+1000x1500'
+      - series: 'dynamo_request_duration_seconds_bucket{operation="get",result="ok",size="small",le="0.3"}'
+        values: '0+1000x1500'
+      - series: 'dynamo_request_duration_seconds_count{operation="get",result="invalid_request",size="small"}'
+        values: '0+500x1500'
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: RequestSuccessLow
+        exp_alerts: []
+      - eval_time: 6h
+        alertname: RequestLatencyHigh
+        exp_alerts: []
+
+  # 1% of puts fail: both the fast and the slow rule fire, and only for puts.
+  - interval: 15s
+    input_series:
+      - series: 'dynamo_request_duration_seconds_count{operation="put",result="ok",size="small"}'
+        values: '0+990x1500'
+      - series: 'dynamo_request_duration_seconds_count{operation="put",result="write_outcome_unknown",size="small"}'
+        values: '0+10x1500'
+      - series: 'dynamo_request_duration_seconds_count{operation="get",result="ok",size="small"}'
+        values: '0+1000x1500'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: RequestSuccessLow
+        exp_alerts:
+          - exp_labels:
+              operation: put
+              speed: fast
+            exp_annotations:
+              summary: "put requests are failing fast enough to use up a month's error budget in about 2 days"
+              slo: "99.99% of requests succeed (design §8.1)"
+          - exp_labels:
+              operation: put
+              speed: slow
+            exp_annotations:
+              summary: "put requests are failing fast enough to use up a month's error budget in about 5 days"
+              slo: "99.99% of requests succeed (design §8.1)"
+
+  # 0.01% failures is exactly the budget: no alert.
+  - interval: 15s
+    input_series:
+      - series: 'dynamo_request_duration_seconds_count{operation="get",result="ok",size="small"}'
+        values: '0+9999x1500'
+      - series: 'dynamo_request_duration_seconds_count{operation="get",result="read_failed",size="small"}'
+        values: '0+1x1500'
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: RequestSuccessLow
+        exp_alerts: []
+
+  # 5% of gets take over 300 ms. Large values do not count toward the latency SLO.
+  - interval: 15s
+    input_series:
+      - series: 'dynamo_request_duration_seconds_count{operation="get",result="ok",size="small"}'
+        values: '0+1000x1500'
+      - series: 'dynamo_request_duration_seconds_bucket{operation="get",result="ok",size="small",le="0.3"}'
+        values: '0+950x1500'
+      - series: 'dynamo_request_duration_seconds_count{operation="put",result="ok",size="large"}'
+        values: '0+100x1500'
+      - series: 'dynamo_request_duration_seconds_bucket{operation="put",result="ok",size="large",le="0.3"}'
+        values: '0+0x1500'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: RequestLatencyHigh
+        exp_alerts:
+          - exp_labels:
+              operation: get
+              speed: fast
+            exp_annotations:
+              summary: "Too many get requests take over 300 ms"
+              slo: "99.9% of successful requests finish within 300 ms (design §8.1)"
+          - exp_labels:
+              operation: get
+              speed: slow
+            exp_annotations:
+              summary: "Too many get requests take over 300 ms"
+              slo: "99.9% of successful requests finish within 300 ms (design §8.1)"
+
+  # Component targets wait 5 minutes before firing.
+  - interval: 15s
+    input_series:
+      - series: 'dynamo_coordinator_duration_seconds_count{operation="put",result="ok"}'
+        values: '0+100x100'
+      - series: 'dynamo_coordinator_duration_seconds_bucket{operation="put",result="ok",le="0.2"}'
+        values: '0+98x100'
+      - series: 'dynamo_storage_read_duration_seconds_count{service_instance_id="node-a"}'
+        values: '0+100x100'
+      - series: 'dynamo_storage_read_duration_seconds_bucket{service_instance_id="node-a",le="0.05"}'
+        values: '0+90x100'
+      - series: 'dynamo_clock_entries_count'
+        values: '0+100x100'
+      - series: 'dynamo_clock_entries_bucket{le="10"}'
+        values: '0+99x100'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CoordinatorLatencyHigh
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: CoordinatorLatencyHigh
+        exp_alerts:
+          - exp_labels:
+              operation: put
+            exp_annotations:
+              summary: "Less than 99.9% of put requests finish within 200 ms at the coordinator"
+              suggests: "Slow peers or slow storage"
+      - eval_time: 12m
+        alertname: StorageReadSlow
+        exp_alerts:
+          - exp_labels:
+              service_instance_id: node-a
+            exp_annotations:
+              summary: "Node node-a: less than 99% of local reads finish within 50 ms"
+              suggests: "A busy disk or too much compaction"
+      - eval_time: 12m
+        alertname: VectorClocksLarge
+        exp_alerts:
+          - exp_annotations:
+              summary: "Less than 99.9% of writes have a vector clock of 10 entries or fewer"
+              suggests: "Many coordinator restarts, or clients writing with old contexts (design §4)"
