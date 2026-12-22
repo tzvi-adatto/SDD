@@ -1,0 +1,17 @@
+# Build output
+target/
+*.class
+
+# Cluster data and collected logs
+/data/
+/ops/logs/
+
+# Local files
+.DS_Store
+*.log
+*.tmp
+*.swp
+.env*
+.idea/
+.vscode/
+*.iml

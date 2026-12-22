@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>dynamo</groupId>
+    <artifactId>dynamo-parent</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+  </parent>
+  <artifactId>dynamo-system-tests</artifactId>
+  <name>Dynamo system tests</name>
+  <description>Integration, fault, and load tests that start real clusters</description>
+
+  <dependencies>
+    <dependency>
+      <groupId>dynamo</groupId>
+      <artifactId>dynamo-client</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>dynamo</groupId>
+      <artifactId>dynamo-sample-client</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>dynamo</groupId>
+      <artifactId>dynamo-server</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.hdrhistogram</groupId>
+      <artifactId>HdrHistogram</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <properties>
+    <!-- "mvn verify" runs these tests, not "mvn test". -->
+    <load.tests>none</load.tests>
+  </properties>
+
+  <build>
+    <plugins>
+      <plugin>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration><skip>true</skip></configuration>
+      </plugin>
+      <plugin>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <executions>
+          <execution>
+            <goals><goal>integration-test</goal><goal>verify</goal></goals>
+          </execution>
+        </executions>
+        <configuration>
+          <includes>
+            <include>**/integration/*Test.java</include>
+            <include>**/faults/*Test.java</include>
+            <include>**/${load.tests}/*Test.java</include>
+          </includes>
+          <argLine>-XX:+UseZGC</argLine>
+          <systemPropertyVariables>
+            <!-- Where tests that start separate processes find bin/dynamo. -->
+            <dynamo.root>${maven.multiModuleProjectDirectory}</dynamo.root>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+
+  <profiles>
+    <profile>
+      <!-- "mvn verify -Pload" adds the load runs. -->
+      <id>load</id>
+      <properties>
+        <load.tests>load</load.tests>
+      </properties>
+    </profile>
+  </profiles>
+</project>

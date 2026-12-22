@@ -1,0 +1,19 @@
+#!/bin/sh
+# Starts a Dynamo component. Build it first with "mvn package".
+# Usage: bin/dynamo <command> [--config file] [options]
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+jar="$root/server/target/dynamo-server.jar"
+
+if [ ! -f "$jar" ]; then
+    echo "Not built yet. Run 'mvn package' in $root first." >&2
+    exit 1
+fi
+
+if [ -n "${JAVA_HOME:-}" ]; then java="$JAVA_HOME/bin/java"; else java=java; fi
+
+# The Z garbage collector keeps pauses short. A long pause would look like a dead node to its peers.
+# JAVA_OPTS can add options, such as -Xmx8g for a large cluster. It is split on spaces on purpose.
+# shellcheck disable=SC2086
+exec "$java" -XX:+UseZGC ${JAVA_OPTS:-} -jar "$jar" "$@"
