@@ -54,7 +54,7 @@ Request and storage times use bucket edges at 5, 10, 25, **50**, 100, 150, **200
 | `dynamo.client.merges` | Counter | `result` | Client library | "Merge and save" success rate |
 | `dynamo.console.data.age` | Gauge, s | none | Console | Age of the data shown |
 
-`operation` is `get` or `put`. `size` is `small` for values up to 100 KB and `large` above that; latency targets use only
+`operation` is `get` or `put`. `role` is `primary` or `replica`: the node's role for the key's token. `size` is `small` for values up to 100 KB and `large` above that; latency targets use only
 `small`. `dynamo.clock.entries` has bucket edges at 1, 2, 5, 10, 20, 50, and 100. `result` is `ok` or an error code from the [HTTP API](./http-api.md), in lower
 case. `dynamo.client.merges` also uses `merge_failed` when the application's merge function fails. `NOT_FOUND`, `INVALID_REQUEST`, and `TOO_LARGE` are correct answers, so they count as successes.
 
@@ -97,8 +97,8 @@ Grafana loads these from `ops/grafana/` at startup, with Prometheus and Jaeger a
 
 | Dashboard | Panels |
 |-----------|--------|
-| Cluster | Success rate, p99.9 latency, request rate, load per node against the average |
-| Node | Storage latency, memtable size, flushes, compactions, background work |
+| Cluster | Success rate, p99.9 latency, request rate, load per node against the average, coordinator latency, error budget left |
+| Node | Storage latency, memtable size, flushes, compactions, background work, clock size, ring version |
 | Replication | Hints waiting, repair age, transfers, reads with several versions, clock size |
 | Gateway | Ring version by node, publish time, tokens below N copies |
 
@@ -131,6 +131,9 @@ Nothing is sent by email or chat.
 - `RequestSuccessLow` and `RequestLatencyHigh` each have a fast rule (14.4 times the budget over 1 hour and 5 minutes) and a
   slow rule (6 times over 6 hours and 30 minutes), told apart by a `speed` label. A rule fires while both of its windows
   are over the limit. With very few requests, a single failure can set one off.
+- Prometheus keeps the error ratios of both service SLOs as recording rules, `dynamo:request_errors:ratio_rate<window>`
+  and `dynamo:request_slow:ratio_rate<window>` for 5m, 30m, 1h, and 6h. [docs/slos.md](../../../docs/slos.md) lists every SLO
+  with its alert.
 - Freshness, convergence, and durability are measured only in test runs, so they have no alert (design §8.4).
 - "None" still allows for the 5-second export and 15-second scrape.
 - If Prometheus or the Collector stops, alerts stop too. The console then shows its data as out of date.

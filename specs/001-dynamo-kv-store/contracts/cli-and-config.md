@@ -21,6 +21,7 @@ The sample client is a separate program, `bin/dynamo-cart`. See [sample-client.m
   to disk first.
 - Exit codes: 0 for a normal stop, 1 for a startup failure, and 2 for bad options or settings.
 - `cluster` restarts existing nodes when it finds their data. `--nodes` then starts only the missing ones.
+- Until the console is built (Story 6), `cluster` starts no console.
 - `cluster` keeps its data in `gateway/`, `lb/`, and `node-1/`, `node-2/`, and so on, inside `--data-dir`.
 
 ## Settings

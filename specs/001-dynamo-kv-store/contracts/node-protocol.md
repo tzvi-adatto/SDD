@@ -20,6 +20,13 @@ All numbers are big-endian.
 | Trace context | 25 bytes | Trace ID, span ID, and flags; all zeros if there is no trace |
 | Body | Variable | Byte arrays and text have a 4-byte length first |
 
+- Type codes: requests are 1 to 21 in the order of the table below. Replies are `ACCEPTED` (64), `OK` (65), `PONG` (66),
+  `FOUND` (67, versions), `STORED` (68, new context), `DIGESTS` (69), `POSITIONS` (70), `BATCH` (71, keys and versions),
+  `RING` (72), `NODES` (73), `TEXT` (74, JSON for the console), and `FAILURE` (75, an error code and a message).
+- A ring map is sent as JSON text, the same form the gateway and nodes save to disk.
+- A component uses one connection for the requests it sends to another, so a pair of components has one connection in
+  each direction.
+
 Replies may arrive in any order. A body over the limit is sent in several frames with the same request ID, and `More` is
 0 only in the last one (DU-17).
 
@@ -27,7 +34,7 @@ Replies may arrive in any order. A body over the limit is sent in several frames
 
 | Message | From → to | Body | Reply |
 |---------|-----------|------|-------|
-| `CLIENT_GET` | Load balancer → node | key, R or none | `ACCEPTED`, then versions and context |
+| `CLIENT_GET` | Load balancer → node | key, R or none | `ACCEPTED`, then the versions; the context is the clock that covers them |
 | `CLIENT_PUT` | Load balancer → node | key, context, value | `ACCEPTED`, then new context |
 | `COORDINATE_PUT` | Node → coordinator | key, context, value | `ACCEPTED`, then new context |
 | `REPLICA_GET` | Coordinator → node | key | Versions, including any held as hints |

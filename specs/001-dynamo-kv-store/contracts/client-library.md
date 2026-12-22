@@ -44,7 +44,9 @@ public final class Context {
 - A version that arrives during `mergeAndSave` is not replaced and shows up in a later `get`.
 - With an `OpenTelemetry` object, the library reports its own spans and merge counts and passes the trace ID to
   the load balancer. Without one, it reports nothing. See [telemetry.md](./telemetry.md).
-- The library never retries by itself, because retrying a write can create a conflict. The application decides.
+- The library never retries by itself, because retrying a write can create a conflict. The application decides. There is
+  one exception: if the connection closes before any answer to a `get`, Java's HTTP client may send the `get` again. It
+  never does this for a `put`.
 - A call waits at most 2 seconds for the load balancer. This is longer than the 500 ms request limit, so it ends a
   call only when the load balancer or the network has stopped answering.
 - A `DynamoClient` and a `Context` can be shared by several threads.
