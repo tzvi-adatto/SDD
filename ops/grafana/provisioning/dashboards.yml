@@ -1,0 +1,10 @@
+# Loads the dashboards in ops/grafana/dashboards at startup.
+apiVersion: 1
+
+providers:
+  - name: Dynamo
+    folder: Dynamo
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

@@ -1,0 +1,56 @@
+# Receives telemetry from every component and passes it on (contracts/telemetry.md "Data flow").
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 16
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+  batch:
+    timeout: 1s
+
+exporters:
+  # Prometheus scrapes this port inside Docker.
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    # Forgets a stopped node after 30 seconds.
+    metric_expiration: 30s
+    # Turns service.name and service.instance.id into labels on every metric.
+    resource_to_telemetry_conversion:
+      enabled: true
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+  # Each log body is already one JSON record, so it is written as it is, one per line.
+  file/logs:
+    path: /logs/dynamo.jsonl
+    encoding: text_encoding
+    rotation:
+      max_megabytes: 100
+      max_backups: 3
+
+extensions:
+  text_encoding:
+    encoding: utf8
+    marshaling_separator: "\n"
+
+service:
+  extensions: [text_encoding]
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/jaeger]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [file/logs]

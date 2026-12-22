@@ -1,0 +1,105 @@
+# SLO rules from design §8 and contracts/telemetry.md "Alerts". Tests are in alerts_test.yml (run ops/check.sh).
+#
+# Request results that count as failures: read_failed, unavailable, and write_outcome_unknown. not_found is a correct
+# answer. invalid_request and too_large are the client's mistake and do not count at all (design §8.1).
+groups:
+  - name: dynamo-slo
+    rules:
+      # Availability SLI: the share of requests that failed, per operation, over each alert window.
+      - record: dynamo:request_errors:ratio_rate5m
+        expr: |
+          sum by (operation) (rate(dynamo_request_duration_seconds_count{result=~"read_failed|unavailable|write_outcome_unknown"}[5m]))
+          /
+          sum by (operation) (rate(dynamo_request_duration_seconds_count{result!~"invalid_request|too_large"}[5m]))
+      - record: dynamo:request_errors:ratio_rate30m
+        expr: |
+          sum by (operation) (rate(dynamo_request_duration_seconds_count{result=~"read_failed|unavailable|write_outcome_unknown"}[30m]))
+          /
+          sum by (operation) (rate(dynamo_request_duration_seconds_count{result!~"invalid_request|too_large"}[30m]))
+      - record: dynamo:request_errors:ratio_rate1h
+        expr: |
+          sum by (operation) (rate(dynamo_request_duration_seconds_count{result=~"read_failed|unavailable|write_outcome_unknown"}[1h]))
+          /
+          sum by (operation) (rate(dynamo_request_duration_seconds_count{result!~"invalid_request|too_large"}[1h]))
+      - record: dynamo:request_errors:ratio_rate6h
+        expr: |
+          sum by (operation) (rate(dynamo_request_duration_seconds_count{result=~"read_failed|unavailable|write_outcome_unknown"}[6h]))
+          /
+          sum by (operation) (rate(dynamo_request_duration_seconds_count{result!~"invalid_request|too_large"}[6h]))
+
+      # Latency SLI: the share of successful requests with values up to 100 KB that took over 300 ms.
+      - record: dynamo:request_slow:ratio_rate5m
+        expr: |
+          1 - sum by (operation) (rate(dynamo_request_duration_seconds_bucket{result=~"ok|not_found",size="small",le="0.3"}[5m]))
+          / sum by (operation) (rate(dynamo_request_duration_seconds_count{result=~"ok|not_found",size="small"}[5m]))
+      - record: dynamo:request_slow:ratio_rate30m
+        expr: |
+          1 - sum by (operation) (rate(dynamo_request_duration_seconds_bucket{result=~"ok|not_found",size="small",le="0.3"}[30m]))
+          / sum by (operation) (rate(dynamo_request_duration_seconds_count{result=~"ok|not_found",size="small"}[30m]))
+      - record: dynamo:request_slow:ratio_rate1h
+        expr: |
+          1 - sum by (operation) (rate(dynamo_request_duration_seconds_bucket{result=~"ok|not_found",size="small",le="0.3"}[1h]))
+          / sum by (operation) (rate(dynamo_request_duration_seconds_count{result=~"ok|not_found",size="small"}[1h]))
+      - record: dynamo:request_slow:ratio_rate6h
+        expr: |
+          1 - sum by (operation) (rate(dynamo_request_duration_seconds_bucket{result=~"ok|not_found",size="small",le="0.3"}[6h]))
+          / sum by (operation) (rate(dynamo_request_duration_seconds_count{result=~"ok|not_found",size="small"}[6h]))
+
+      # Service SLOs (design §8.3): fire while both windows use up the error budget too fast.
+      # Availability budget: 0.01%. Fast: 14.4 times over 1 h and 5 min. Slow: 6 times over 6 h and 30 min.
+      - alert: RequestSuccessLow
+        expr: dynamo:request_errors:ratio_rate1h > (14.4 * 0.0001) and dynamo:request_errors:ratio_rate5m > (14.4 * 0.0001)
+        labels:
+          speed: fast
+        annotations:
+          summary: "{{ $labels.operation }} requests are failing fast enough to use up a month's error budget in about 2 days"
+          slo: "99.99% of requests succeed (design §8.1)"
+      - alert: RequestSuccessLow
+        expr: dynamo:request_errors:ratio_rate6h > (6 * 0.0001) and dynamo:request_errors:ratio_rate30m > (6 * 0.0001)
+        labels:
+          speed: slow
+        annotations:
+          summary: "{{ $labels.operation }} requests are failing fast enough to use up a month's error budget in about 5 days"
+          slo: "99.99% of requests succeed (design §8.1)"
+      # Latency budget: 0.1%.
+      - alert: RequestLatencyHigh
+        expr: dynamo:request_slow:ratio_rate1h > (14.4 * 0.001) and dynamo:request_slow:ratio_rate5m > (14.4 * 0.001)
+        labels:
+          speed: fast
+        annotations:
+          summary: "Too many {{ $labels.operation }} requests take over 300 ms"
+          slo: "99.9% of successful requests finish within 300 ms (design §8.1)"
+      - alert: RequestLatencyHigh
+        expr: dynamo:request_slow:ratio_rate6h > (6 * 0.001) and dynamo:request_slow:ratio_rate30m > (6 * 0.001)
+        labels:
+          speed: slow
+        annotations:
+          summary: "Too many {{ $labels.operation }} requests take over 300 ms"
+          slo: "99.9% of successful requests finish within 300 ms (design §8.1)"
+
+  # Component targets (design §8.2) alert after being missed for 5 minutes.
+  - name: dynamo-components
+    rules:
+      - alert: CoordinatorLatencyHigh
+        expr: |
+          sum by (operation) (rate(dynamo_coordinator_duration_seconds_bucket{result="ok",le="0.2"}[5m]))
+          / sum by (operation) (rate(dynamo_coordinator_duration_seconds_count{result="ok"}[5m])) < 0.999
+        for: 5m
+        annotations:
+          summary: "Less than 99.9% of {{ $labels.operation }} requests finish within 200 ms at the coordinator"
+          suggests: "Slow peers or slow storage"
+      - alert: StorageReadSlow
+        expr: |
+          sum by (service_instance_id) (rate(dynamo_storage_read_duration_seconds_bucket{le="0.05"}[1m]))
+          / sum by (service_instance_id) (rate(dynamo_storage_read_duration_seconds_count[1m])) < 0.99
+        for: 5m
+        annotations:
+          summary: "Node {{ $labels.service_instance_id }}: less than 99% of local reads finish within 50 ms"
+          suggests: "A busy disk or too much compaction"
+      - alert: VectorClocksLarge
+        expr: |
+          sum(rate(dynamo_clock_entries_bucket{le="10"}[5m])) / sum(rate(dynamo_clock_entries_count[5m])) < 0.999
+        for: 5m
+        annotations:
+          summary: "Less than 99.9% of writes have a vector clock of 10 entries or fewer"
+          suggests: "Many coordinator restarts, or clients writing with old contexts (design §4)"
